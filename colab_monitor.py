@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Colab Pro Multi-Account & Multi-GPU Real-Time Dashboard — White Liquid Glass v4.6.
+"""Colab Pro Multi-Account & Multi-GPU Real-Time Dashboard — White Liquid Glass v4.7.
 
 Features:
   - Dynamic 1–5 Colab Pro accounts management (OAuth2 / ADC, add/edit/enable/remove)
@@ -12,31 +12,39 @@ Features:
 
 from __future__ import annotations
 
+import base64
 import collections
 import concurrent.futures
 import csv
 import ctypes
+import hashlib
 import http.server
 import json
 import os
 import queue
 import re
+import socket
 import socketserver
+import ssl
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 import webbrowser
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import webview
 
 APP_TITLE = "Colab Pro 算力监控看板"
-APP_VERSION = "4.6"
+APP_VERSION = "4.7"
 WINDOW_TITLE = f"{APP_TITLE} · {APP_VERSION}"
 MUTEX_NAME = "Local\\ColabProMonitorDashboard_SingleInstance_v2"
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
@@ -965,11 +973,500 @@ def fetch_account_snapshot(cfg: dict, acc: dict) -> AccountSnapshot:
     return snap
 
 
+_TELEMETRY_KERNEL_LOCK = threading.Lock()
+_TELEMETRY_KERNELS: dict[str, str] = {}  # runtime url -> dedicated telemetry kernel_id
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def _load_session_runtime_info(cfg: dict, session: SessionInfo) -> tuple[str, str, str] | None:
+    """Read (runtime_url, proxy_token, user_kernel_id) from colab-cli sessions JSON."""
+    acc = _find_account(cfg, session.account_id)
+    if acc is None:
+        return None
+    cfg_path_raw = str(acc.get("config_path") or "").strip()
+    sess_file = Path(cfg_path_raw) if cfg_path_raw else (Path.home() / ".config" / "colab-cli" / "sessions.json")
+    if not sess_file.is_file():
+        return None
+    try:
+        data = json.loads(sess_file.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    entry = data.get(session.name)
+    if not isinstance(entry, dict) and session.endpoint:
+        for val in data.values():
+            if isinstance(val, dict) and val.get("endpoint") == session.endpoint:
+                entry = val
+                break
+    if not isinstance(entry, dict):
+        return None
+    url = str(entry.get("url") or "").strip().rstrip("/")
+    token = str(entry.get("token") or "").strip()
+    user_kid = str(entry.get("kernel_id") or "").strip()
+    if not url or not token:
+        return None
+    return url, token, user_kid
+
+
+def _jupyter_http_json(
+    url: str,
+    token: str,
+    method: str = "GET",
+    body: dict | None = None,
+    timeout: float = 8.0,
+):
+    headers = {
+        "X-Colab-Runtime-Proxy-Token": token,
+        "X-Colab-Client-Agent": "colab-cli",
+        "Accept": "application/json",
+    }
+    raw_body = None
+    if body is not None:
+        raw_body = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=raw_body, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        return json.loads(raw) if raw.strip() else None
+
+
+def _pick_telemetry_kernel(
+    runtime_url: str,
+    token: str,
+    user_kernel_id: str,
+    timeout: float = 8.0,
+) -> tuple[str | None, str, bool]:
+    """Select or create an isolated idle kernel for telemetry.
+
+    Returns (kernel_id, mode, user_kernel_busy).
+    Never blocks on the user's training kernel when it is busy.
+    """
+    kernels = _jupyter_http_json(f"{runtime_url}/api/kernels", token, method="GET", timeout=timeout)
+    if not isinstance(kernels, list):
+        kernels = []
+    by_id = {str(k.get("id")): k for k in kernels if isinstance(k, dict) and k.get("id")}
+    user_k = by_id.get(user_kernel_id) if user_kernel_id else None
+    user_busy = bool(user_k and str(user_k.get("execution_state") or "").lower() == "busy")
+
+    with _TELEMETRY_KERNEL_LOCK:
+        cached_kid = _TELEMETRY_KERNELS.get(runtime_url)
+
+    # 1. Reuse cached dedicated telemetry kernel if still alive and not busy
+    if cached_kid and cached_kid != user_kernel_id and cached_kid in by_id:
+        st = str(by_id[cached_kid].get("execution_state") or "").lower()
+        if st in ("idle", "starting"):
+            return cached_kid, "dedicated", user_busy
+
+    # 2. Reuse any existing idle auxiliary Python kernel (never the user's primary kernel)
+    for k in kernels:
+        if not isinstance(k, dict):
+            continue
+        kid = str(k.get("id") or "")
+        if not kid or kid == user_kernel_id:
+            continue
+        st = str(k.get("execution_state") or "").lower()
+        kname = str(k.get("name") or "python3").lower()
+        if st == "idle" and "python" in kname:
+            with _TELEMETRY_KERNEL_LOCK:
+                _TELEMETRY_KERNELS[runtime_url] = kid
+            return kid, "idle_aux", user_busy
+
+    # 3. Spawn one dedicated lightweight telemetry kernel (bounded so kernels never leak)
+    if len(by_id) < 4:
+        try:
+            created = _jupyter_http_json(
+                f"{runtime_url}/api/kernels",
+                token,
+                method="POST",
+                body={"name": "python3"},
+                timeout=timeout,
+            )
+            if isinstance(created, dict) and created.get("id"):
+                kid = str(created["id"])
+                with _TELEMETRY_KERNEL_LOCK:
+                    _TELEMETRY_KERNELS[runtime_url] = kid
+                return kid, "spawned", user_busy
+        except Exception:
+            pass
+
+    # 4. Fallback to user kernel ONLY if it is explicitly idle
+    if user_k and str(user_k.get("execution_state") or "").lower() == "idle":
+        return user_kernel_id, "user_idle", False
+
+    return None, "all_busy", user_busy
+
+
+class _SimpleWSSClient:
+    """Minimal stdlib RFC 6455 WebSocket client with TLS & HTTP CONNECT proxy support."""
+
+    def __init__(self, ws_url: str, headers: dict[str, str], timeout: float = 12.0) -> None:
+        self._sock: socket.socket | None = None
+        self._buf = bytearray()
+        self._connect(ws_url, headers, timeout)
+
+    def _connect(self, ws_url: str, headers: dict[str, str], timeout: float) -> None:
+        parsed = urllib.parse.urlparse(ws_url)
+        scheme = parsed.scheme.lower()
+        use_tls = scheme == "wss"
+        host = parsed.hostname or ""
+        port = parsed.port or (443 if use_tls else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        host_hdr = host if ((use_tls and port == 443) or (not use_tls and port == 80)) else f"{host}:{port}"
+
+        proxies = urllib.request.getproxies()
+        proxy_url = None
+        if not urllib.request.proxy_bypass(host):
+            proxy_url = proxies.get("https" if use_tls else "http") or proxies.get("all")
+
+        sock: socket.socket | None = None
+        try:
+            if proxy_url and proxy_url.lower().startswith(("http://", "https://")):
+                pp = urllib.parse.urlparse(proxy_url)
+                p_host = pp.hostname or ""
+                p_port = pp.port or (443 if pp.scheme.lower() == "https" else 8080)
+                sock = socket.create_connection((p_host, p_port), timeout=timeout)
+                if pp.scheme.lower() == "https":
+                    sock = ssl.create_default_context().wrap_socket(sock, server_hostname=p_host)
+                connect_lines = [
+                    f"CONNECT {host}:{port} HTTP/1.1",
+                    f"Host: {host}:{port}",
+                ]
+                if pp.username is not None:
+                    creds = f"{urllib.parse.unquote(pp.username)}:{urllib.parse.unquote(pp.password or '')}"
+                    b64 = base64.b64encode(creds.encode("utf-8")).decode("ascii")
+                    connect_lines.append(f"Proxy-Authorization: Basic {b64}")
+                sock.sendall(("\r\n".join(connect_lines) + "\r\n\r\n").encode("ascii"))
+                resp_buf = bytearray()
+                while b"\r\n\r\n" not in resp_buf:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        raise ConnectionError("Proxy closed during CONNECT")
+                    resp_buf.extend(chunk)
+                    if len(resp_buf) > 65536:
+                        raise ConnectionError("Proxy response too large")
+                status_line = resp_buf.split(b"\r\n", 1)[0].decode("latin1", errors="replace")
+                if " 200 " not in status_line:
+                    raise ConnectionError(f"Proxy CONNECT failed: {status_line}")
+            else:
+                sock = socket.create_connection((host, port), timeout=timeout)
+
+            if use_tls:
+                sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+            sock.settimeout(timeout)
+
+            ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+            req_lines = [
+                f"GET {path} HTTP/1.1",
+                f"Host: {host_hdr}",
+                "Upgrade: websocket",
+                "Connection: Upgrade",
+                f"Sec-WebSocket-Key: {ws_key}",
+                "Sec-WebSocket-Version: 13",
+            ]
+            for k, v in headers.items():
+                req_lines.append(f"{k}: {v}")
+            sock.sendall(("\r\n".join(req_lines) + "\r\n\r\n").encode("utf-8"))
+
+            hdr_buf = bytearray()
+            while b"\r\n\r\n" not in hdr_buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise ConnectionError("WebSocket closed during handshake")
+                hdr_buf.extend(chunk)
+                if len(hdr_buf) > 65536:
+                    raise ConnectionError("WebSocket handshake header too large")
+
+            sep = hdr_buf.index(b"\r\n\r\n")
+            hdr_text = hdr_buf[:sep].decode("latin1", errors="replace")
+            self._buf = bytearray(hdr_buf[sep + 4:])
+            first_line = hdr_text.splitlines()[0] if hdr_text else ""
+            if " 101 " not in first_line:
+                raise ConnectionError(f"WebSocket handshake failed: {first_line}")
+
+            expected_accept = base64.b64encode(
+                hashlib.sha1((ws_key + _WS_GUID).encode("ascii")).digest()
+            ).decode("ascii")
+            accept_ok = False
+            for ln in hdr_text.splitlines()[1:]:
+                if ":" in ln:
+                    hk, hv = ln.split(":", 1)
+                    if hk.strip().lower() == "sec-websocket-accept" and hv.strip() == expected_accept:
+                        accept_ok = True
+                        break
+            if not accept_ok:
+                raise ConnectionError("Invalid Sec-WebSocket-Accept header")
+            self._sock = sock
+        except Exception:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            raise
+
+    def _recv_exact(self, n: int, deadline: float) -> bytes:
+        assert self._sock is not None
+        while len(self._buf) < n:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("WebSocket read timeout")
+            self._sock.settimeout(min(1.0, left))
+            try:
+                chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            except socket.timeout:
+                continue
+            if not chunk:
+                raise ConnectionError("WebSocket connection closed")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        assert self._sock is not None
+        header = bytearray([0x80 | (opcode & 0x0F)])
+        length = len(payload)
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        mask = os.urandom(4)
+        header.extend(mask)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        self._sock.sendall(bytes(header) + masked)
+
+    def send_text(self, text: str) -> None:
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def recv_text(self, deadline: float) -> str | None:
+        fragments: list[bytes] = []
+        frag_opcode: int | None = None
+        while True:
+            b0, b1 = self._recv_exact(2, deadline)
+            fin = bool(b0 & 0x80)
+            opcode = b0 & 0x0F
+            masked = bool(b1 & 0x80)
+            length = b1 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._recv_exact(2, deadline))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._recv_exact(8, deadline))[0]
+            mask_key = self._recv_exact(4, deadline) if masked else b""
+            payload = self._recv_exact(length, deadline) if length else b""
+            if masked and payload:
+                payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+
+            if opcode == 0x8:  # Close
+                try:
+                    self._send_frame(0x8, b"")
+                except Exception:
+                    pass
+                return None
+            if opcode == 0x9:  # Ping
+                try:
+                    self._send_frame(0xA, payload)
+                except Exception:
+                    pass
+                continue
+            if opcode == 0xA:  # Pong
+                continue
+            if opcode in (0x1, 0x2):
+                frag_opcode = opcode
+                fragments = [payload]
+            elif opcode == 0x0 and frag_opcode is not None:
+                fragments.append(payload)
+            if fin and frag_opcode is not None:
+                data = b"".join(fragments)
+                if frag_opcode == 0x1:
+                    return data.decode("utf-8", errors="replace")
+                # Ignore binary frames (only JSON text messages are expected)
+                fragments = []
+                frag_opcode = None
+
+    def close(self) -> None:
+        if self._sock is not None:
+            try:
+                self._send_frame(0x8, b"")
+            except Exception:
+                pass
+            try:
+                self._sock.close()
+            except Exception:
+                pass
+            self._sock = None
+
+
+def _ws_execute_python(
+    runtime_url: str,
+    token: str,
+    kernel_id: str,
+    code: str,
+    timeout: float = 14.0,
+) -> tuple[str, str]:
+    """Execute Python snippet on a specific Jupyter kernel over WSS and return (stdout, err)."""
+    session_id = uuid.uuid4().hex
+    msg_id = uuid.uuid4().hex
+    ws_base = re.sub(r"^http", "ws", runtime_url, count=1)
+    qs = urllib.parse.urlencode({"session_id": session_id, "colab-runtime-proxy-token": token})
+    ws_url = f"{ws_base}/api/kernels/{kernel_id}/channels?{qs}"
+    headers = {
+        "X-Colab-Runtime-Proxy-Token": token,
+        "X-Colab-Client-Agent": "colab-cli",
+    }
+    exec_msg = {
+        "channel": "shell",
+        "header": {
+            "msg_id": msg_id,
+            "username": "colab_monitor",
+            "session": session_id,
+            "msg_type": "execute_request",
+            "version": "5.3",
+            "date": datetime.now(timezone.utc).isoformat(),
+        },
+        "parent_header": {},
+        "metadata": {},
+        "content": {
+            "code": code,
+            "silent": False,
+            "store_history": False,
+            "user_expressions": {},
+            "allow_stdin": False,
+            "stop_on_error": True,
+        },
+        "buffers": [],
+    }
+
+    deadline = time.monotonic() + timeout
+    client = _SimpleWSSClient(ws_url, headers, timeout=min(8.0, timeout))
+    stdout_parts: list[str] = []
+    err_msg = ""
+    try:
+        client.send_text(json.dumps(exec_msg))
+        while True:
+            raw = client.recv_text(deadline)
+            if raw is None:
+                raise ConnectionError("WebSocket closed before kernel finished")
+            try:
+                msg = json.loads(raw)
+            except Exception:
+                continue
+            header = msg.get("header") or {}
+            parent = msg.get("parent_header") or {}
+            content = msg.get("content") or {}
+            mtype = header.get("msg_type")
+
+            if mtype == "status" and content.get("execution_state") in ("dead", "restarting"):
+                raise RuntimeError(f"Kernel {content.get('execution_state')}")
+
+            if parent.get("msg_id") != msg_id:
+                continue
+
+            if mtype == "stream" and content.get("name") == "stdout":
+                stdout_parts.append(str(content.get("text") or ""))
+            elif mtype == "error":
+                ename = content.get("ename") or "Error"
+                evalue = content.get("evalue") or ""
+                err_msg = f"{ename}: {evalue}"
+            elif mtype == "status" and content.get("execution_state") == "idle":
+                break
+    finally:
+        client.close()
+
+    return "".join(stdout_parts), err_msg
+
+
+def _parse_telemetry_stdout(out: str) -> tuple[dict | None, str]:
+    for line in out.splitlines():
+        if "__TELEMETRY_JSON__" in line:
+            raw = line.split("__TELEMETRY_JSON__", 1)[1].strip()
+            try:
+                return json.loads(raw), ""
+            except Exception as exc:
+                return None, f"JSON 解析失败: {exc}"
+    return None, "远端未返回遥测数据"
+
+
+def _fetch_telemetry_direct(
+    cfg: dict, session: SessionInfo, code: str
+) -> tuple[dict | None, str, bool]:
+    """Collect telemetry directly via an isolated Jupyter kernel (never blocked by busy training kernel).
+
+    Returns (payload_or_None, error_message, allow_cli_fallback).
+    """
+    info = _load_session_runtime_info(cfg, session)
+    if info is None:
+        return None, "", True
+    runtime_url, token, user_kid = info
+
+    last_err = ""
+    user_busy = False
+    for attempt in range(2):
+        try:
+            kid, mode, user_busy = _pick_telemetry_kernel(runtime_url, token, user_kid, timeout=7.0)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                return None, f"遥测凭据已过期 ({exc.code})", True
+            if exc.code == 404:
+                return None, "远端会话已结束 (404)", False
+            last_err = f"遥测内核查询失败: HTTP {exc.code}"
+            continue
+        except Exception as exc:
+            last_err = f"遥测内核查询失败: {exc}"
+            continue
+
+        if not kid:
+            return None, "遥测失败: 远端内核均繁忙，无法分配独立遥测内核", False
+
+        try:
+            out, k_err = _ws_execute_python(runtime_url, token, kid, code, timeout=14.0)
+            if k_err:
+                last_err = f"遥测脚本异常: {k_err}"
+                break
+            payload, parse_err = _parse_telemetry_stdout(out)
+            if payload is not None:
+                return payload, "", False
+            last_err = parse_err
+        except TimeoutError:
+            # Evict possibly wedged dedicated kernel and retry once
+            with _TELEMETRY_KERNEL_LOCK:
+                if _TELEMETRY_KERNELS.get(runtime_url) == kid:
+                    _TELEMETRY_KERNELS.pop(runtime_url, None)
+            last_err = "遥测超时 (14s)"
+            if attempt == 0:
+                continue
+        except Exception as exc:
+            with _TELEMETRY_KERNEL_LOCK:
+                if _TELEMETRY_KERNELS.get(runtime_url) == kid:
+                    _TELEMETRY_KERNELS.pop(runtime_url, None)
+            last_err = f"遥测连接失败: {exc}"
+            if attempt == 0:
+                continue
+
+    # Never fall back to `colab exec` if the user's primary kernel is known to be busy
+    return None, last_err, (not user_busy)
+
+
 def fetch_session_telemetry(cfg: dict, session: SessionInfo, log_path: str) -> tuple[dict | None, str]:
+    code = REMOTE_TELEMETRY_SCRIPT.replace("__LOG_PATH__", json.dumps(log_path))
+
+    # Primary fast path: isolated Jupyter kernel over direct REST + WSS
+    direct_payload, direct_err, allow_fallback = _fetch_telemetry_direct(cfg, session, code)
+    if direct_payload is not None:
+        return direct_payload, ""
+    if not allow_fallback:
+        return None, direct_err or "遥测采集失败"
+
+    # Legacy fallback via colab CLI (only when direct runtime metadata is unavailable or token needs refresh)
     prefix, env_extra, err_msg = _account_prefix(cfg, session.account_id)
     if err_msg:
-        return None, err_msg
-    code = REMOTE_TELEMETRY_SCRIPT.replace("__LOG_PATH__", json.dumps(log_path))
+        return None, direct_err or err_msg
     tmp_path = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -978,7 +1475,7 @@ def fetch_session_telemetry(cfg: dict, session: SessionInfo, log_path: str) -> t
             tf.write(code)
             tmp_path = tf.name
 
-        last_err = ""
+        last_err = direct_err
         for _ in range(2):
             rc, out, err = _run_cli(
                 prefix + ["exec", "-s", session.name, "--timeout", "18", "-f", tmp_path],
@@ -986,14 +1483,10 @@ def fetch_session_telemetry(cfg: dict, session: SessionInfo, log_path: str) -> t
                 timeout=22,
             )
             if rc == 0:
-                for line in out.splitlines():
-                    if "__TELEMETRY_JSON__" in line:
-                        raw = line.split("__TELEMETRY_JSON__", 1)[1].strip()
-                        try:
-                            return json.loads(raw), ""
-                        except Exception as exc:
-                            return None, f"JSON 解析失败: {exc}"
-                last_err = "远端未返回遥测数据"
+                payload, parse_err = _parse_telemetry_stdout(out)
+                if payload is not None:
+                    return payload, ""
+                last_err = parse_err
             else:
                 last_err = f"遥测失败: {_extract_error(out, err, rc)}"
                 if "Connection was lost" in (out + err) or "SSLEOF" in (out + err):
@@ -1009,6 +1502,10 @@ def fetch_session_telemetry(cfg: dict, session: SessionInfo, log_path: str) -> t
 
 
 def stop_remote_session(cfg: dict, session: SessionInfo) -> tuple[bool, str]:
+    info = _load_session_runtime_info(cfg, session)
+    if info is not None:
+        with _TELEMETRY_KERNEL_LOCK:
+            _TELEMETRY_KERNELS.pop(info[0], None)
     prefix, env_extra, err_msg = _account_prefix(cfg, session.account_id)
     if err_msg:
         return False, err_msg
@@ -4148,12 +4645,24 @@ function renderState(st) {
     logBox.textContent = (logs.tail && logs.tail.length) ? logs.tail.join("\n") : "(暂无日志输出)";
     if (wasBottom) logBox.scrollTop = logBox.scrollHeight;
   } else {
-    document.getElementById("gpuName").textContent = "GPU 硬件实时遥测（当前无活跃会话）";
-    document.getElementById("gpuDriver").textContent = "闲置";
+    const activeSessions = st.all_sessions || [];
+    const hasActive = activeSessions.length > 0;
+    const telErr = st.telemetry_error || "";
+    if (hasActive) {
+      document.getElementById("gpuName").textContent = telErr
+        ? "GPU 硬件实时遥测（采集异常，会话运行中）"
+        : "GPU 硬件实时遥测（正在采集独立内核遥测...）";
+      document.getElementById("gpuDriver").textContent = telErr ? "遥测异常" : "采集中";
+      document.getElementById("procCountBadge").textContent = telErr ? "遥测中断" : "采集中";
+      document.getElementById("procBody").innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--text-3);padding:20px">${escapeHtml(telErr || "会话在线，正在等待远端遥测数据返回...")}</td></tr>`;
+    } else {
+      document.getElementById("gpuName").textContent = "GPU 硬件实时遥测（当前无活跃会话）";
+      document.getElementById("gpuDriver").textContent = "闲置";
+      document.getElementById("procCountBadge").textContent = "0 个进程";
+      document.getElementById("procBody").innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--text-3);padding:20px">当前无运行中的 GPU 会话</td></tr>';
+    }
     ["ringGpu","ringVram","ringPower","ringTemp"].forEach((id) => setRing(id, 0));
     ["valGpu","valVram","valPower","valTemp"].forEach((id) => document.getElementById(id).textContent = "--");
-    document.getElementById("procCountBadge").textContent = "0 个进程";
-    document.getElementById("procBody").innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--text-3);padding:20px">当前无运行中的 GPU 会话</td></tr>';
   }
 
   const hist = st.history || { gpu_util: [], vram_pct: [], power_w: [], temp_c: [] };
