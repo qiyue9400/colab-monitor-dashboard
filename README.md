@@ -6,15 +6,15 @@
 
 > 以下截图均基于脱敏演示数据生成，不含真实账号信息。
 
-### 1. 实时监控（多账号额度 + GPU 遥测 + 趋势图 + 训练日志）
+### 1. 实时监控（多账号额度 + GPU 遥测 + 任务/Epoch 进度 + 训练日志）
 
 ![实时监控](docs/images/live_monitor.png)
 
-### 2. 显卡申请首页（在线算力快速释放 + 并发抢卡总览 + 语音提醒）
+### 2. 显卡申请首页（在线算力快速释放 + 并发/聚合抢卡总览 + 语音提醒）
 
 ![显卡申请首页](docs/images/gpu_requester_home.png)
 
-### 3. 并发抢卡任务（GPU / PRO 6000 / TPU / 高内存规格 + 独立倒计时）
+### 3. 并发抢卡任务（GPU / PRO 6000 / TPU / 秒级会话名 / 多账号聚合竞速）
 
 ![并发抢卡任务](docs/images/gpu_requester_task.png)
 
@@ -152,6 +152,16 @@ python build_exe.py
        ],
        "updated_at": "2026-11-29 16:20:30"
      }
+     ```
+     参考原子写入函数：
+     ```python
+     import json, os, time
+     def write_task_progress(data, path="/content/task_progress.json"):
+         data["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+         tmp = path + ".tmp"
+         with open(tmp, "w", encoding="utf-8") as f:
+             json.dump(data, f, ensure_ascii=False, indent=2)
+         os.replace(tmp, path)
      ```
    - 启动后必须立即向我汇报：后台进程 `PID`、远端日志文件完整路径（如 `/content/<任务名>.log`）、进度文件路径（`/content/task_progress.json`）以及产物输出目录；之后配合定时巡检读取日志尾部和 `nvidia-smi` 查看进度。
    - 断点续跑优先：每完成关键阶段及时打包（建议放到 `/content/zips/` 或 `/content/outputs/`）拉回本地存档并校验完整性。
