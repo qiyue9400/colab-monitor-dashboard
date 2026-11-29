@@ -2,6 +2,26 @@
 
 基于 `google-colab-cli` 与 `pywebview` 的多账号 Google Colab Pro 算力实时监控与并发抢卡桌面看板。
 
+## 界面预览
+
+> 以下截图均基于脱敏演示数据生成，不含真实账号信息。
+
+### 1. 实时监控（多账号额度 + GPU 遥测 + 趋势图 + 训练日志）
+
+![实时监控](docs/images/live_monitor.png)
+
+### 2. 显卡申请首页（在线算力快速释放 + 并发抢卡总览 + 语音提醒）
+
+![显卡申请首页](docs/images/gpu_requester_home.png)
+
+### 3. 并发抢卡任务（GPU / PRO 6000 / TPU / 高内存规格 + 独立倒计时）
+
+![并发抢卡任务](docs/images/gpu_requester_task.png)
+
+### 4. 历史账单（累计消耗统计 + 按硬件分布 + 账单导出）
+
+![历史账单](docs/images/usage_history.png)
+
 ## 主要功能
 
 - **多账号统一监控（支持 1–5 个账号）**
