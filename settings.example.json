@@ -1,0 +1,33 @@
+{
+  "colab_exe": "colab",
+  "refresh_sec": 20,
+  "log_path": "auto",
+  "voice_enabled": true,
+  "notify_enabled": true,
+  "req_account": "acc1",
+  "req_gpu": "A100",
+  "req_high_mem": false,
+  "req_interval_sec": 120,
+  "req_session_name": "colab_a100",
+  "req_mode": "loop",
+  "accounts": [
+    {
+      "id": "acc1",
+      "name": "账号 1 · user1@example.com",
+      "short_name": "账号1",
+      "auth_type": "oauth2",
+      "adc_path": "",
+      "config_path": "",
+      "enabled": true
+    },
+    {
+      "id": "acc2",
+      "name": "账号 2 · user2@example.com",
+      "short_name": "账号2",
+      "auth_type": "adc",
+      "adc_path": "~/.config/colab-cli/account2_adc.json",
+      "config_path": "~/.config/colab-cli/sessions_account2.json",
+      "enabled": false
+    }
+  ]
+}

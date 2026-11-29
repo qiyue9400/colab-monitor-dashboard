@@ -1,0 +1,4572 @@
+#!/usr/bin/env python3
+"""Colab Pro Multi-Account & Multi-GPU Real-Time Dashboard — White Liquid Glass v4.6.
+
+Features:
+  - Dynamic 1–5 Colab Pro accounts management (OAuth2 / ADC, add/edit/enable/remove)
+  - Concurrent Multi-GPU Auto-Requester (run multiple independent GPU request tasks simultaneously)
+  - One-click per-GPU & Release-All manual GPU release controls on both Live & Request views
+  - Windows Desktop Notification + concise 3x Chinese TTS voice broadcast (no session name)
+    for both GPU acquired and GPU released events
+  - Zero-freeze local 127.0.0.1 HTTP architecture + responsive narrow-window layout
+"""
+
+from __future__ import annotations
+
+import collections
+import concurrent.futures
+import csv
+import ctypes
+import http.server
+import json
+import os
+import queue
+import re
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+import webbrowser
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+import webview
+
+APP_TITLE = "Colab Pro 算力监控看板"
+APP_VERSION = "4.6"
+WINDOW_TITLE = f"{APP_TITLE} · {APP_VERSION}"
+MUTEX_NAME = "Local\\ColabProMonitorDashboard_SingleInstance_v2"
+CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+ACCELERATOR_SPECS: dict[str, dict] = {
+    "H100": {"kind": "gpu", "label": "H100", "vram": "80G", "high_mem": "optional", "voice": "H100 显卡"},
+    "G4":   {"kind": "gpu", "label": "PRO 6000", "vram": "96G", "high_mem": "optional", "voice": "PRO 6000 显卡"},
+    "A100": {"kind": "gpu", "label": "A100", "vram": "40G", "high_mem": "yes", "voice": "A100 显卡"},
+    "L4":   {"kind": "gpu", "label": "L4", "vram": "24G", "high_mem": "no", "voice": "L4 显卡"},
+    "T4":   {"kind": "gpu", "label": "T4", "vram": "16G", "high_mem": "yes", "voice": "T4 显卡"},
+    "V6E1": {"kind": "tpu", "label": "TPU v6e", "vram": "32G", "high_mem": "no", "voice": "TPU v6e"},
+    "V5E1": {"kind": "tpu", "label": "TPU v5e", "vram": "16G", "high_mem": "no", "voice": "TPU v5e"},
+}
+SUPPORTED_GPUS = tuple(ACCELERATOR_SPECS.keys())
+MAX_ACCOUNTS = 5
+PREFERRED_PORT = 17865
+
+
+_EMAIL_RE = re.compile(r"([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})")
+
+
+def _mask_email_in_text(text: str) -> str:
+    """Mask email digits/middle chars for compact privacy-safe display on dashboard cards."""
+    def _sub(m: re.Match) -> str:
+        local, dom = m.group(1), m.group(2)
+        short_dom = re.sub(r"\.(com|cn|net|org|edu)$", "", dom, flags=re.I)
+        prefix = local[:3] if len(local) > 3 else local[:1]
+        return f"{prefix}***@{short_dom}"
+    return _EMAIL_RE.sub(_sub, str(text or ""))
+
+
+def _accel_label(code: str, high_mem: bool = False) -> str:
+    key = str(code or "").strip().upper()
+    spec = ACCELERATOR_SPECS.get(key)
+    base = spec["label"] if spec else (str(code or "GPU").strip() or "GPU")
+    if high_mem and spec and spec.get("high_mem") != "no":
+        return f"{base} 高内存"
+    return base
+
+
+def _accel_voice(code: str, high_mem: bool = False) -> str:
+    key = str(code or "").strip().upper()
+    spec = ACCELERATOR_SPECS.get(key)
+    base = spec["voice"] if spec else f"{code or 'GPU'} 显卡"
+    if high_mem and spec and spec.get("high_mem") != "no":
+        return f"高内存 {base}"
+    return base
+
+REMOTE_TELEMETRY_SCRIPT = r"""
+import glob, json, os, shutil, subprocess, time
+
+def _read_cpu_pct():
+    def _snap():
+        with open("/proc/stat", "r") as f:
+            parts = [int(x) for x in f.readline().split()[1:9]]
+        idle = parts[3] + parts[4]
+        total = sum(parts)
+        return idle, total
+    try:
+        i1, t1 = _snap()
+        time.sleep(0.2)
+        i2, t2 = _snap()
+        dt = max(t2 - t1, 1)
+        return round(100.0 * (1.0 - (i2 - i1) / dt), 1)
+    except Exception:
+        return None
+
+def _read_mem():
+    info = {}
+    try:
+        with open("/proc/meminfo", "r") as f:
+            for line in f:
+                k, v = line.split(":", 1)
+                info[k.strip()] = int(v.strip().split()[0])
+        total_gb = info.get("MemTotal", 0) / (1024 * 1024)
+        avail_gb = info.get("MemAvailable", info.get("MemFree", 0)) / (1024 * 1024)
+        used_gb = max(total_gb - avail_gb, 0.0)
+        return {"used_gb": round(used_gb, 2), "total_gb": round(total_gb, 2)}
+    except Exception:
+        return {"used_gb": 0.0, "total_gb": 0.0}
+
+def _read_gpu():
+    fields = [
+        "name", "driver_version", "memory.used", "memory.total",
+        "utilization.gpu", "utilization.memory", "power.draw", "power.limit",
+        "temperature.gpu", "clocks.current.graphics", "clocks.current.memory",
+        "pstate", "fan.speed"
+    ]
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", f"--query-gpu={','.join(fields)}", "--format=csv,noheader,nounits"],
+            stderr=subprocess.DEVNULL, text=True, timeout=6
+        ).strip()
+        if not out:
+            return None
+        row = [x.strip() for x in out.splitlines()[0].split(",")]
+        def _f(v):
+            try:
+                return float(v)
+            except Exception:
+                return None
+        return {
+            "name": row[0],
+            "driver": row[1],
+            "mem_used_mib": _f(row[2]),
+            "mem_total_mib": _f(row[3]),
+            "util_gpu": _f(row[4]),
+            "util_mem": _f(row[5]),
+            "power_draw_w": _f(row[6]),
+            "power_limit_w": _f(row[7]),
+            "temp_c": _f(row[8]),
+            "clock_gpu_mhz": _f(row[9]),
+            "clock_mem_mhz": _f(row[10]),
+            "pstate": row[11] if len(row) > 11 else "",
+            "fan_pct": _f(row[12]) if len(row) > 12 else None,
+        }
+    except Exception as e:
+        return {"error": str(e)}
+
+def _read_procs():
+    gpu_mem = {}
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-compute-apps=pid,used_gpu_memory", "--format=csv,noheader,nounits"],
+            stderr=subprocess.DEVNULL, text=True, timeout=6
+        ).strip()
+        for line in out.splitlines():
+            if not line.strip():
+                continue
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 2:
+                try:
+                    gpu_mem[int(parts[0])] = int(float(parts[1]))
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    procs = []
+    try:
+        out = subprocess.check_output(
+            ["ps", "-eo", "pid,pcpu,pmem,etime,args", "--no-headers"],
+            stderr=subprocess.DEVNULL, text=True, timeout=6
+        )
+        for line in out.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            parts = s.split(None, 4)
+            if len(parts) < 5:
+                continue
+            try:
+                pid = int(parts[0])
+                pcpu = float(parts[1])
+                pmem = float(parts[2])
+            except Exception:
+                continue
+            etime = parts[3]
+            cmd = parts[4]
+            gmem = gpu_mem.get(pid, 0)
+            low = cmd.lower()
+            is_interesting = (
+                gmem > 0
+                or ("python" in low and "ipykernel" not in low and "jupyter" not in low and "telemetry" not in low)
+                or pcpu >= 10.0
+            )
+            if is_interesting:
+                procs.append({
+                    "pid": pid,
+                    "gpu_mib": gmem,
+                    "cpu_pct": pcpu,
+                    "mem_pct": pmem,
+                    "etime": etime,
+                    "cmd": cmd[:260],
+                })
+    except Exception:
+        pass
+    procs.sort(key=lambda r: (r["gpu_mib"], r["cpu_pct"]), reverse=True)
+    return procs[:25]
+
+def _read_logs(requested_log):
+    candidates = sorted(
+        [p for p in glob.glob("/content/*.log") + glob.glob("/content/*/*.log") + glob.glob("/content/*/*/*.log") if os.path.isfile(p)],
+        key=lambda p: os.path.getmtime(p),
+        reverse=True,
+    )[:15]
+    req = (requested_log or "").strip()
+    if req and req.lower() != "auto" and os.path.isfile(req):
+        chosen = req
+    else:
+        chosen = candidates[0] if candidates else ""
+    tail_lines = []
+    if chosen and os.path.isfile(chosen):
+        try:
+            with open(chosen, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(size - 24576, 0), os.SEEK_SET)
+                data = f.read().decode("utf-8", errors="replace")
+            tail_lines = data.splitlines()[-55:]
+        except Exception as e:
+            tail_lines = [f"[读取日志失败: {e}]"]
+    recent_files = []
+    for pat in ("/content/zips/*", "/content/*.zip", "/content/outputs/*/*.csv", "/content/outputs/*/*.json"):
+        for fp in glob.glob(pat):
+            if os.path.isfile(fp) and not fp.endswith(".flag"):
+                recent_files.append((os.path.getmtime(fp), os.path.relpath(fp, "/content"), round(os.path.getsize(fp) / 1024.0, 1)))
+    recent_files.sort(reverse=True)
+    zips = [{"name": rel, "size_kb": sz} for _, rel, sz in recent_files[:8]]
+    return {"candidates": ["auto"] + candidates, "chosen": chosen, "tail": tail_lines, "zips": zips}
+
+disk = shutil.disk_usage("/content")
+try:
+    with open("/proc/uptime", "r") as f:
+        uptime_s = float(f.read().split()[0])
+except Exception:
+    uptime_s = 0.0
+try:
+    load1, load5, load15 = os.getloadavg()
+except Exception:
+    load1 = load5 = load15 = 0.0
+
+payload = {
+    "ts": time.time(),
+    "gpu": _read_gpu(),
+    "host": {
+        "cpu_pct": _read_cpu_pct(),
+        "cpu_count": os.cpu_count() or 0,
+        "mem": _read_mem(),
+        "disk_used_gb": round(disk.used / (1024 ** 3), 2),
+        "disk_total_gb": round(disk.total / (1024 ** 3), 2),
+        "disk_free_gb": round(disk.free / (1024 ** 3), 2),
+        "loadavg": [round(load1, 2), round(load5, 2), round(load15, 2)],
+        "uptime_sec": int(uptime_s),
+    },
+    "procs": _read_procs(),
+    "logs": _read_logs(__LOG_PATH__),
+}
+print("__TELEMETRY_JSON__" + json.dumps(payload, ensure_ascii=False), flush=True)
+"""
+
+WIN_ALERT_PS = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$title = $env:COLAB_ALERT_TITLE
+$body = $env:COLAB_ALERT_BODY
+$voice = $env:COLAB_ALERT_VOICE
+$doNotify = ($env:COLAB_ALERT_NOTIFY -eq '1')
+$doVoice = ($env:COLAB_ALERT_VOICE_ON -eq '1')
+
+$ni = $null
+if ($doNotify) {
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+    $ni = New-Object System.Windows.Forms.NotifyIcon
+    $ni.Icon = [System.Drawing.SystemIcons]::Information
+    $ni.BalloonTipIcon = [System.Windows.Forms.ToolTipIcon]::Info
+    $ni.BalloonTipTitle = $title
+    $ni.BalloonTipText = $body
+    $ni.Visible = $true
+    $ni.ShowBalloonTip(8000)
+}
+
+if ($doVoice -and $voice) {
+    [System.Media.SystemSounds]::Asterisk.Play()
+    Start-Sleep -Milliseconds 180
+    Add-Type -AssemblyName System.Speech
+    $synth = New-Object System.Speech.Synthesis.SpeechSynthesizer
+    $zhVoice = $synth.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.Name -like 'zh*' } | Select-Object -First 1
+    if ($zhVoice) {
+        $synth.SelectVoice($zhVoice.VoiceInfo.Name)
+    }
+    $synth.Volume = 100
+    $synth.Rate = 0
+    for ($i = 0; $i -lt 3; $i++) {
+        $synth.Speak($voice)
+        if ($i -lt 2) {
+            Start-Sleep -Milliseconds 450
+        }
+    }
+    $synth.Dispose()
+} elseif ($doNotify) {
+    Start-Sleep -Seconds 6
+}
+
+if ($ni -ne $null) {
+    Start-Sleep -Seconds 2
+    $ni.Visible = $false
+    $ni.Dispose()
+}
+"""
+
+
+def _config_dir() -> Path:
+    return Path.home() / ".config" / "colab-monitor"
+
+
+def _settings_file() -> Path:
+    return _config_dir() / "settings.json"
+
+
+def _history_file() -> Path:
+    return _config_dir() / "usage_history.json"
+
+
+def _cache_file() -> Path:
+    return _config_dir() / "last_accounts_cache.json"
+
+
+def _default_accounts(acc2_adc: str | None = None, acc2_cfg: str | None = None) -> list[dict]:
+    home = Path.home()
+    accounts = [
+        {
+            "id": "acc1",
+            "name": "账号 1 · 主号",
+            "short_name": "账号1",
+            "auth_type": "oauth2",
+            "adc_path": "",
+            "config_path": "",
+            "enabled": True,
+        },
+    ]
+    if acc2_adc:
+        accounts.append({
+            "id": "acc2",
+            "name": "账号 2 · 副号",
+            "short_name": "账号2",
+            "auth_type": "adc",
+            "adc_path": acc2_adc,
+            "config_path": acc2_cfg or str(home / ".config" / "colab-cli" / "sessions_account2.json"),
+            "enabled": True,
+        })
+    return accounts
+
+
+def _default_colab_exe() -> str:
+    import shutil
+    found = shutil.which("colab")
+    if found:
+        return found
+    home = Path.home()
+    cand = home / ".local" / "bin" / ("colab.exe" if sys.platform == "win32" else "colab")
+    return str(cand)
+
+
+def _default_settings() -> dict:
+    return {
+        "colab_exe": _default_colab_exe(),
+        "refresh_sec": 20,
+        "log_path": "auto",
+        "voice_enabled": True,
+        "notify_enabled": True,
+        "req_account": "acc1",
+        "req_gpu": "A100",
+        "req_high_mem": False,
+        "req_interval_sec": 120,
+        "req_session_name": "colab_a100",
+        "req_mode": "loop",
+        "accounts": _default_accounts(),
+    }
+
+
+def _normalize_accounts(raw_list: list) -> list[dict]:
+    out: list[dict] = []
+    seen_ids: set[str] = set()
+    home = Path.home()
+    for idx, item in enumerate(raw_list[:MAX_ACCOUNTS], 1):
+        if not isinstance(item, dict):
+            continue
+        aid = re.sub(r"[^A-Za-z0-9_-]+", "", str(item.get("id") or f"acc{idx}"))[:20] or f"acc{idx}"
+        while aid in seen_ids:
+            aid = f"{aid}_{idx}"
+        seen_ids.add(aid)
+        auth_type = "oauth2" if str(item.get("auth_type", "adc")).lower() == "oauth2" else "adc"
+        name = str(item.get("name") or f"账号 {idx}").strip()[:64] or f"账号 {idx}"
+        short = str(item.get("short_name") or name.split("·")[0].replace(" ", "")).strip()[:16] or f"账号{idx}"
+        adc_path = str(item.get("adc_path") or "").strip()
+        cfg_path = str(item.get("config_path") or "").strip()
+        if auth_type == "adc" and not cfg_path:
+            cfg_path = str(home / ".config" / "colab-cli" / f"sessions_{aid}.json")
+        out.append({
+            "id": aid,
+            "name": name,
+            "short_name": short,
+            "auth_type": auth_type,
+            "adc_path": adc_path,
+            "config_path": cfg_path,
+            "enabled": bool(item.get("enabled", True)),
+        })
+    return out or _default_accounts()
+
+
+def load_settings() -> dict:
+    cfg = _default_settings()
+    p = _settings_file()
+    if p.is_file():
+        try:
+            saved = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                for k in cfg:
+                    if k == "accounts":
+                        continue
+                    if k in saved and saved[k] is not None:
+                        cfg[k] = saved[k]
+                if isinstance(saved.get("accounts"), list) and saved["accounts"]:
+                    cfg["accounts"] = _normalize_accounts(saved["accounts"])
+                else:
+                    # Migrate legacy v2/v3 acc2_adc & acc2_config cleanly
+                    cfg["accounts"] = _default_accounts(
+                        acc2_adc=saved.get("acc2_adc"),
+                        acc2_cfg=saved.get("acc2_config"),
+                    )
+        except Exception:
+            pass
+    return cfg
+
+
+def save_settings(cfg: dict) -> None:
+    p = _settings_file()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def _find_account(cfg: dict, account_id: str) -> dict | None:
+    for a in cfg.get("accounts", []):
+        if a.get("id") == account_id:
+            return a
+    return None
+
+
+def _account_short(cfg: dict, account_id: str) -> str:
+    acc = _find_account(cfg, account_id)
+    if acc:
+        return str(acc.get("short_name") or acc.get("name") or account_id)
+    return "账号1" if account_id == "acc1" else ("账号2" if account_id == "acc2" else account_id)
+
+
+def _account_title(acc: dict) -> str:
+    nm = _mask_email_in_text(str(acc.get("name") or acc.get("id")))
+    return nm
+
+
+def _sanitize_session_name(name: str, gpu: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", (name or "").strip()).strip("_-")
+    if not cleaned:
+        cleaned = f"colab_{gpu.lower()}"
+    return cleaned[:48]
+
+
+@dataclass
+class SessionInfo:
+    account_id: str
+    account_short: str
+    name: str
+    endpoint: str
+    hardware: str
+    shape: str
+    variant: str
+
+    @property
+    def key(self) -> str:
+        return f"{self.account_id}:{self.name}"
+
+    @property
+    def label(self) -> str:
+        return f"{self.account_short} · {self.name} ({self.hardware})"
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d["key"] = self.key
+        d["label"] = self.label
+        return d
+
+
+@dataclass
+class AccountSnapshot:
+    account_id: str
+    title: str
+    short_name: str
+    auth_type: str = "adc"
+    enabled: bool = True
+    ok: bool = False
+    balance: float | None = None
+    usage_rate: float | None = None
+    active_assignments: int = 0
+    sessions: list[SessionInfo] = field(default_factory=list)
+    error: str = ""
+    updated_at: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "account_id": self.account_id,
+            "title": self.title,
+            "short_name": self.short_name,
+            "auth_type": self.auth_type,
+            "enabled": self.enabled,
+            "ok": self.ok,
+            "balance": self.balance,
+            "usage_rate": self.usage_rate,
+            "active_assignments": self.active_assignments,
+            "sessions": [s.to_dict() for s in self.sessions],
+            "error": self.error,
+            "updated_at": self.updated_at,
+        }
+
+
+class UsageLedger:
+    """Persistent GPU session usage & compute-unit billing history across up to 5 accounts."""
+
+    def __init__(self) -> None:
+        self.records: list[dict] = []
+        self._load()
+
+    def _load(self) -> None:
+        p = _history_file()
+        if not p.is_file():
+            return
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                self.records = [r for r in data if isinstance(r, dict) and r.get("endpoint")]
+        except Exception:
+            self.records = []
+
+    def _save(self) -> None:
+        p = _history_file()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(self.records, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(tmp, p)
+
+    @staticmethod
+    def _fmt_ts(ts: float | None) -> str:
+        if not ts:
+            return "--"
+        return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+
+    def update(
+        self,
+        snapshots: dict[str, AccountSnapshot],
+        target_session: SessionInfo | None,
+        telemetry: dict | None,
+    ) -> None:
+        now = time.time()
+        changed = False
+        by_endpoint = {r["endpoint"]: r for r in self.records}
+
+        for acc_id, snap in snapshots.items():
+            if not snap.ok:
+                continue
+            active_eps = {s.endpoint for s in snap.sessions}
+            n_active = max(len(snap.sessions), 1)
+            per_sess_rate = (snap.usage_rate or 0.0) / n_active if snap.usage_rate is not None else 0.0
+
+            for sess in snap.sessions:
+                rec = by_endpoint.get(sess.endpoint)
+                if rec is None:
+                    rec = {
+                        "endpoint": sess.endpoint,
+                        "account_id": acc_id,
+                        "account_label": snap.short_name,
+                        "session_name": sess.name,
+                        "hardware": sess.hardware,
+                        "gpu_model": sess.hardware,
+                        "shape": sess.shape,
+                        "status": "running",
+                        "start_ts": now,
+                        "last_seen_ts": now,
+                        "end_ts": None,
+                        "duration_sec": 0,
+                        "rate_per_hr": round(per_sess_rate, 3),
+                        "start_balance": snap.balance,
+                        "last_balance": snap.balance,
+                        "credits_used": 0.0,
+                        "credits_mode": "est",
+                        "peak_vram_mib": 0.0,
+                        "peak_power_w": 0.0,
+                        "uptime_synced": False,
+                    }
+                    self.records.append(rec)
+                    by_endpoint[sess.endpoint] = rec
+                    changed = True
+                else:
+                    rec["status"] = "running"
+                    rec["account_label"] = snap.short_name
+                    rec["session_name"] = sess.name
+                    rec["last_seen_ts"] = now
+                    rec["end_ts"] = None
+                    if per_sess_rate > 0:
+                        rec["rate_per_hr"] = round(per_sess_rate, 3)
+                    if snap.balance is not None:
+                        if rec.get("start_balance") is None:
+                            rec["start_balance"] = snap.balance
+                        rec["last_balance"] = snap.balance
+                    changed = True
+
+                if target_session and target_session.endpoint == sess.endpoint and telemetry:
+                    gpu = telemetry.get("gpu") or {}
+                    host = telemetry.get("host") or {}
+                    if gpu.get("name"):
+                        rec["gpu_model"] = gpu["name"]
+                    mu = gpu.get("mem_used_mib")
+                    if mu is not None:
+                        rec["peak_vram_mib"] = max(float(rec.get("peak_vram_mib") or 0.0), float(mu))
+                    pw = gpu.get("power_draw_w")
+                    if pw is not None:
+                        rec["peak_power_w"] = max(float(rec.get("peak_power_w") or 0.0), float(pw))
+                    up_s = host.get("uptime_sec")
+                    if up_s and up_s > 0:
+                        inferred_start = now - float(up_s)
+                        if not rec.get("uptime_synced") or inferred_start < float(rec["start_ts"]) - 15:
+                            rec["start_ts"] = inferred_start
+                            rec["uptime_synced"] = True
+                            if snap.balance is not None and rec["rate_per_hr"] > 0:
+                                est_so_far = rec["rate_per_hr"] * (float(up_s) / 3600.0)
+                                obs_drop = max(0.0, float(rec["start_balance"] or snap.balance) - float(snap.balance))
+                                if est_so_far > obs_drop + 0.05:
+                                    rec["start_balance"] = round(float(snap.balance) + est_so_far, 2)
+
+                dur = max(0.0, now - float(rec["start_ts"]))
+                rec["duration_sec"] = int(round(dur))
+                est_cu = float(rec["rate_per_hr"] or 0.0) * (dur / 3600.0)
+                obs_cu = None
+                if n_active == 1 and rec.get("start_balance") is not None and rec.get("last_balance") is not None:
+                    diff = float(rec["start_balance"]) - float(rec["last_balance"])
+                    if diff >= 0:
+                        obs_cu = diff
+                if obs_cu is not None and obs_cu > 0 and abs(obs_cu - est_cu) <= max(0.6, est_cu * 0.5):
+                    rec["credits_used"] = round(obs_cu, 3)
+                    rec["credits_mode"] = "actual"
+                else:
+                    rec["credits_used"] = round(max(est_cu, obs_cu or 0.0), 3)
+                    rec["credits_mode"] = "est"
+
+            for rec in self.records:
+                if rec.get("account_id") == acc_id and rec.get("status") == "running":
+                    if rec["endpoint"] not in active_eps:
+                        rec["status"] = "ended"
+                        rec["end_ts"] = now
+                        dur = max(0.0, now - float(rec["start_ts"]))
+                        rec["duration_sec"] = int(round(dur))
+                        if snap.balance is not None:
+                            rec["last_balance"] = snap.balance
+                        est_cu = float(rec["rate_per_hr"] or 0.0) * (dur / 3600.0)
+                        if rec.get("start_balance") is not None and rec.get("last_balance") is not None:
+                            diff = max(0.0, float(rec["start_balance"]) - float(rec["last_balance"]))
+                            if diff > 0:
+                                rec["credits_used"] = round(diff, 3)
+                                rec["credits_mode"] = "actual"
+                            else:
+                                rec["credits_used"] = round(est_cu, 3)
+                        else:
+                            rec["credits_used"] = round(est_cu, 3)
+                        changed = True
+
+        if changed:
+            self._save()
+
+    def clear_ended(self) -> int:
+        before = len(self.records)
+        self.records = [r for r in self.records if r.get("status") == "running"]
+        removed = before - len(self.records)
+        if removed:
+            self._save()
+        return removed
+
+    def export_csv(self, dst_path: Path) -> int:
+        rows = sorted(self.records, key=lambda r: float(r.get("start_ts") or 0), reverse=True)
+        headers = [
+            "状态", "账号", "会话名", "显卡型号", "硬件规格", "节点",
+            "开始时间", "结束时间", "使用时长(分钟)", "计费速率(CU/hr)",
+            "消耗积分(CU)", "起始余额", "结束/当前余额", "峰值显存(MiB)", "峰值功耗(W)"
+        ]
+        with dst_path.open("w", newline="", encoding="utf-8-sig") as fh:
+            w = csv.writer(fh)
+            w.writerow(headers)
+            for r in rows:
+                w.writerow([
+                    "运行中" if r.get("status") == "running" else "已结束",
+                    r.get("account_label", ""),
+                    r.get("session_name", ""),
+                    r.get("gpu_model") or r.get("hardware", ""),
+                    r.get("shape", ""),
+                    r.get("endpoint", ""),
+                    self._fmt_ts(r.get("start_ts")),
+                    "运行中" if r.get("status") == "running" else self._fmt_ts(r.get("end_ts")),
+                    round(float(r.get("duration_sec") or 0) / 60.0, 1),
+                    r.get("rate_per_hr", 0.0),
+                    round(float(r.get("credits_used") or 0.0), 3),
+                    "" if r.get("start_balance") is None else f"{r['start_balance']:.2f}",
+                    "" if r.get("last_balance") is None else f"{r['last_balance']:.2f}",
+                    round(float(r.get("peak_vram_mib") or 0.0), 0),
+                    round(float(r.get("peak_power_w") or 0.0), 1),
+                ])
+        return len(rows)
+
+    def payload(self, accounts_cfg: list[dict]) -> dict:
+        ordered = sorted(self.records, key=lambda r: float(r.get("start_ts") or 0), reverse=True)
+        tot_sec = sum(int(r.get("duration_sec") or 0) for r in ordered)
+        tot_cu = sum(float(r.get("credits_used") or 0.0) for r in ordered)
+        by_hw: dict[str, dict] = {}
+        by_acc: dict[str, dict] = {
+            a["id"]: {"id": a["id"], "label": a.get("short_name") or a["id"], "count": 0, "duration_sec": 0, "credits": 0.0}
+            for a in accounts_cfg
+        }
+        items = []
+        for r in ordered:
+            hw = str(r.get("hardware") or r.get("gpu_model") or "GPU")
+            if hw not in by_hw:
+                by_hw[hw] = {"hardware": hw, "count": 0, "duration_sec": 0, "credits": 0.0}
+            by_hw[hw]["count"] += 1
+            by_hw[hw]["duration_sec"] += int(r.get("duration_sec") or 0)
+            by_hw[hw]["credits"] += float(r.get("credits_used") or 0.0)
+
+            aid = str(r.get("account_id") or "")
+            if aid not in by_acc and aid:
+                by_acc[aid] = {"id": aid, "label": r.get("account_label") or aid, "count": 0, "duration_sec": 0, "credits": 0.0}
+            if aid in by_acc:
+                by_acc[aid]["count"] += 1
+                by_acc[aid]["duration_sec"] += int(r.get("duration_sec") or 0)
+                by_acc[aid]["credits"] += float(r.get("credits_used") or 0.0)
+
+            items.append({
+                "endpoint": r.get("endpoint", ""),
+                "account_id": aid,
+                "account_label": r.get("account_label", ""),
+                "session_name": r.get("session_name", ""),
+                "hardware": hw,
+                "gpu_model": r.get("gpu_model") or hw,
+                "shape": r.get("shape", ""),
+                "status": r.get("status", "ended"),
+                "start_str": self._fmt_ts(r.get("start_ts")),
+                "end_str": "运行中" if r.get("status") == "running" else self._fmt_ts(r.get("end_ts")),
+                "duration_sec": int(r.get("duration_sec") or 0),
+                "rate_per_hr": float(r.get("rate_per_hr") or 0.0),
+                "credits_used": round(float(r.get("credits_used") or 0.0), 3),
+                "credits_mode": r.get("credits_mode", "est"),
+                "start_balance": r.get("start_balance"),
+                "last_balance": r.get("last_balance"),
+                "peak_vram_mib": round(float(r.get("peak_vram_mib") or 0.0), 0),
+                "peak_power_w": round(float(r.get("peak_power_w") or 0.0), 1),
+            })
+
+        hw_list = sorted(by_hw.values(), key=lambda x: x["credits"], reverse=True)
+        for h in hw_list:
+            h["credits"] = round(h["credits"], 3)
+        for a in by_acc.values():
+            a["credits"] = round(a["credits"], 3)
+
+        return {
+            "total_sessions": len(ordered),
+            "total_duration_sec": tot_sec,
+            "total_credits": round(tot_cu, 3),
+            "by_hardware": hw_list,
+            "by_account": by_acc,
+            "records": items,
+        }
+
+
+def _kill_process_tree(pid: int) -> None:
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            return
+        except Exception:
+            pass
+    try:
+        os.kill(pid, 9)
+    except Exception:
+        pass
+
+
+def _clean_env(env_extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ)
+    for k in ("_MEIPASS", "_MEIPASS2", "PYTHONHOME", "PYTHONPATH", "TCL_LIBRARY", "TK_LIBRARY"):
+        env.pop(k, None)
+    env["PYTHONIOENCODING"] = "utf-8"
+    if env_extra:
+        env.update(env_extra)
+    return env
+
+
+def _run_cli(args: list[str], env_extra: dict[str, str] | None = None, timeout: int = 16) -> tuple[int, str, str]:
+    proc = subprocess.Popen(
+        args,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=_clean_env(env_extra),
+        creationflags=CREATE_NO_WINDOW,
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return proc.returncode, out, err
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(proc.pid)
+        try:
+            proc.wait(timeout=1)
+        except Exception:
+            pass
+        return -1, "", f"命令超时 ({timeout}s)"
+    except Exception as exc:
+        _kill_process_tree(proc.pid)
+        return -1, "", str(exc)
+
+
+def _account_prefix(cfg: dict, account_id: str) -> tuple[list[str], dict[str, str], str]:
+    exe = cfg["colab_exe"]
+    if not Path(exe).is_file():
+        return [], {}, f"未找到 colab.exe: {exe}"
+    acc = _find_account(cfg, account_id)
+    if acc is None:
+        return [], {}, f"未找到账号配置: {account_id}"
+    if acc.get("auth_type") == "oauth2":
+        cmd = [exe, "--auth=oauth2"]
+        if acc.get("config_path"):
+            cmd.extend(["--config", acc["config_path"]])
+        return cmd, {}, ""
+    adc_path = acc.get("adc_path") or ""
+    if not adc_path or not Path(adc_path).is_file():
+        return [], {}, f"未找到 ADC 凭据文件: {adc_path or '(空)'}"
+    cmd = [exe, "--auth=adc"]
+    if acc.get("config_path"):
+        cmd.extend(["--config", acc["config_path"]])
+    return cmd, {"GOOGLE_APPLICATION_CREDENTIALS": adc_path}, ""
+
+
+def _extract_error(out: str, err: str, rc: int) -> str:
+    combined = err + "\n" + out
+    if "Service Unavailable" in combined or "503" in combined:
+        return "503 当前暂无空闲显卡"
+    if "TooManyAssignmentsError" in combined or "412" in combined:
+        return "412 该账号并发会话已达上限"
+    lines = [
+        ln.strip()
+        for ln in combined.splitlines()
+        if ln.strip() and not set(ln.strip()).issubset(set("─┌┐└┘│ "))
+    ]
+    return (lines[-1] if lines else f"rc={rc}")[:140]
+
+
+def _parse_sessions_output(account_id: str, account_short: str, out_s: str) -> list[SessionInfo]:
+    sessions: list[SessionInfo] = []
+    for line in out_s.splitlines():
+        m = re.match(
+            r"^\[([^\]]+)\]\s+(\S+)\s+\|\s+Hardware:\s*([^|]+?)\s*\|\s+Shape:\s*([^|]+?)\s*\|\s+Variant:\s*(.+)$",
+            line.strip(),
+        )
+        if m:
+            sessions.append(
+                SessionInfo(
+                    account_id=account_id,
+                    account_short=account_short,
+                    name=m.group(1).strip(),
+                    endpoint=m.group(2).strip(),
+                    hardware=m.group(3).strip(),
+                    shape=m.group(4).strip(),
+                    variant=m.group(5).strip(),
+                )
+            )
+    return sessions
+
+
+def fetch_account_snapshot(cfg: dict, acc: dict) -> AccountSnapshot:
+    acc_id = acc["id"]
+    short = str(acc.get("short_name") or acc_id)
+    snap = AccountSnapshot(
+        account_id=acc_id,
+        title=_account_title(acc),
+        short_name=short,
+        auth_type=str(acc.get("auth_type", "adc")),
+        enabled=bool(acc.get("enabled", True)),
+        updated_at=datetime.now().strftime("%H:%M:%S"),
+    )
+    if not snap.enabled:
+        snap.error = "已停用"
+        return snap
+
+    prefix, env_extra, err_msg = _account_prefix(cfg, acc_id)
+    if err_msg:
+        snap.error = err_msg
+        return snap
+
+    def _run_with_retry(subcmd: str) -> tuple[int, str, str]:
+        rc, out, err = -1, "", ""
+        for _ in range(2):
+            rc, out, err = _run_cli(prefix + [subcmd], env_extra=env_extra, timeout=14)
+            if rc == 0:
+                break
+            if "SSLEOF" not in (out + err) and "Connection" not in (out + err):
+                break
+        return rc, out, err
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+        fu = ex.submit(_run_with_retry, "usage")
+        fs = ex.submit(_run_with_retry, "sessions")
+        rc_u, out_u, err_u = fu.result()
+        rc_s, out_s, err_s = fs.result()
+
+    if rc_u != 0:
+        snap.error = f"usage 失败: {_extract_error(out_u, err_u, rc_u)}"
+        return snap
+
+    m_bal = re.search(r"Current balance:\s*([0-9.]+)", out_u)
+    m_rate = re.search(r"Usage rate:\s*([0-9.]+)", out_u)
+    m_act = re.search(r"Active assignments:\s*(\d+)", out_u)
+    snap.balance = float(m_bal.group(1)) if m_bal else None
+    snap.usage_rate = float(m_rate.group(1)) if m_rate else None
+    snap.active_assignments = int(m_act.group(1)) if m_act else 0
+
+    if rc_s == 0:
+        snap.sessions = _parse_sessions_output(acc_id, short, out_s)
+    else:
+        snap.error = f"sessions 失败: {_extract_error(out_s, err_s, rc_s)}"
+
+    snap.ok = True
+    snap.updated_at = datetime.now().strftime("%H:%M:%S")
+    return snap
+
+
+def fetch_session_telemetry(cfg: dict, session: SessionInfo, log_path: str) -> tuple[dict | None, str]:
+    prefix, env_extra, err_msg = _account_prefix(cfg, session.account_id)
+    if err_msg:
+        return None, err_msg
+    code = REMOTE_TELEMETRY_SCRIPT.replace("__LOG_PATH__", json.dumps(log_path))
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".py", prefix="colab_tel_", encoding="utf-8", delete=False
+        ) as tf:
+            tf.write(code)
+            tmp_path = tf.name
+
+        last_err = ""
+        for _ in range(2):
+            rc, out, err = _run_cli(
+                prefix + ["exec", "-s", session.name, "--timeout", "18", "-f", tmp_path],
+                env_extra=env_extra,
+                timeout=22,
+            )
+            if rc == 0:
+                for line in out.splitlines():
+                    if "__TELEMETRY_JSON__" in line:
+                        raw = line.split("__TELEMETRY_JSON__", 1)[1].strip()
+                        try:
+                            return json.loads(raw), ""
+                        except Exception as exc:
+                            return None, f"JSON 解析失败: {exc}"
+                last_err = "远端未返回遥测数据"
+            else:
+                last_err = f"遥测失败: {_extract_error(out, err, rc)}"
+                if "Connection was lost" in (out + err) or "SSLEOF" in (out + err):
+                    continue
+                break
+        return None, last_err
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
+
+
+def stop_remote_session(cfg: dict, session: SessionInfo) -> tuple[bool, str]:
+    prefix, env_extra, err_msg = _account_prefix(cfg, session.account_id)
+    if err_msg:
+        return False, err_msg
+    rc, out, err = _run_cli(prefix + ["stop", "-s", session.name], env_extra=env_extra, timeout=24)
+    text = (out + "\n" + err).strip()
+    return rc == 0, text or ("已停止并释放 GPU" if rc == 0 else f"停止失败 rc={rc}")
+
+
+class AlertDispatcher:
+    """Non-blocking serialized Windows desktop notification + 3x Chinese TTS broadcaster."""
+
+    def __init__(self) -> None:
+        self._q: queue.Queue = queue.Queue()
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._seq = 0
+        self._history: collections.deque[dict] = collections.deque(maxlen=40)
+        self._worker = threading.Thread(target=self._run, daemon=True)
+        self._worker.start()
+
+    def shutdown(self) -> None:
+        self._stop.set()
+        self._q.put(None)
+
+    def emit(
+        self,
+        *,
+        kind: str,
+        title: str,
+        body: str,
+        voice_text: str,
+        enable_notify: bool,
+        enable_voice: bool,
+    ) -> dict:
+        with self._lock:
+            self._seq += 1
+            entry = {
+                "id": self._seq,
+                "time": datetime.now().strftime("%H:%M:%S"),
+                "kind": kind,
+                "title": title,
+                "body": body,
+                "voice_text": voice_text,
+                "notified": bool(enable_notify),
+                "voiced": bool(enable_voice),
+            }
+            self._history.appendleft(entry)
+        if enable_notify or enable_voice:
+            self._q.put((title, body, voice_text, bool(enable_notify), bool(enable_voice)))
+        return entry
+
+    def snapshot(self) -> list[dict]:
+        with self._lock:
+            return list(self._history)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                item = self._q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+            title, body, voice_text, do_notify, do_voice = item
+            if sys.platform != "win32":
+                continue
+            try:
+                env = _clean_env({
+                    "COLAB_ALERT_TITLE": title,
+                    "COLAB_ALERT_BODY": body,
+                    "COLAB_ALERT_VOICE": voice_text,
+                    "COLAB_ALERT_NOTIFY": "1" if do_notify else "0",
+                    "COLAB_ALERT_VOICE_ON": "1" if do_voice else "0",
+                })
+                proc = subprocess.Popen(
+                    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", WIN_ALERT_PS],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=env,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                try:
+                    proc.wait(timeout=35)
+                except subprocess.TimeoutExpired:
+                    _kill_process_tree(proc.pid)
+            except Exception:
+                pass
+
+
+class GpuRequestTask:
+    """One independent GPU auto-request job (multiple can run in parallel)."""
+
+    def __init__(
+        self,
+        manager: "MultiGpuRequester",
+        *,
+        task_id: str,
+        account_id: str,
+        account_short: str,
+        gpu: str,
+        high_mem: bool = False,
+        interval_sec: int,
+        session_name: str,
+        mode: str,
+    ) -> None:
+        self.manager = manager
+        self.task_id = task_id
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._active_proc: subprocess.Popen | None = None
+        self._logs: collections.deque[dict] = collections.deque(maxlen=40)
+        spec = ACCELERATOR_SPECS.get(gpu, {"kind": "gpu", "high_mem": "no"})
+        eff_hm = bool(high_mem) and spec.get("high_mem") != "no"
+        disp = _accel_label(gpu, eff_hm)
+        self.state: dict = {
+            "task_id": task_id,
+            "active": True,
+            "phase": "checking",
+            "account_id": account_id,
+            "account_short": account_short,
+            "gpu": gpu,
+            "gpu_label": disp,
+            "high_mem": eff_hm,
+            "interval_sec": interval_sec,
+            "session_name": session_name,
+            "mode": mode,
+            "attempt_count": 0,
+            "started_at": datetime.now().strftime("%H:%M:%S"),
+            "last_attempt_at": "",
+            "last_result": f"已启动：{account_short} · {disp} · 每 {interval_sec}s",
+            "next_attempt_ts": 0.0,
+        }
+        self._log_task("info", f"创建任务：{account_short} · {disp} · 每 {interval_sec}s")
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+
+    def _log_task(self, level: str, text: str) -> None:
+        entry = {"time": datetime.now().strftime("%H:%M:%S"), "level": level, "text": text}
+        with self._lock:
+            self._logs.appendleft(entry)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            d = dict(self.state)
+            d["logs"] = list(self._logs)
+            return d
+
+    def retry_now(self) -> bool:
+        with self._lock:
+            if not self.state["active"]:
+                return False
+            self.state["next_attempt_ts"] = 0.0
+        self._log_task("info", "收到手动立即重试指令")
+        self.manager.add_log("info", f"[{self.state['account_short']}·{self.state['gpu']}·{self.state['session_name']}] 收到立即重试指令")
+        self._wake_event.set()
+        return True
+
+    def stop(self, silent: bool = False) -> None:
+        self._stop_event.set()
+        self._wake_event.set()
+        with self._lock:
+            proc = self._active_proc
+        if proc is not None and proc.poll() is None:
+            _kill_process_tree(proc.pid)
+        if self._thread.is_alive() and self._thread is not threading.current_thread():
+            self._thread.join(timeout=2.5)
+        with self._lock:
+            was_active = self.state["active"]
+            self.state["active"] = False
+            self.state["next_attempt_ts"] = 0.0
+            if self.state["phase"] != "acquired":
+                self.state["phase"] = "stopped"
+            if was_active and not silent:
+                self.state["last_result"] = "已手动停止"
+                self._logs.appendleft({"time": datetime.now().strftime("%H:%M:%S"), "level": "warn", "text": "已手动停止"})
+                self.manager.add_log(
+                    "warn",
+                    f"[{self.state['account_short']}·{self.state['gpu']}·{self.state['session_name']}] 已手动停止",
+                )
+
+    def _run_cancellable_cli(self, args: list[str], env_extra: dict[str, str], timeout: int) -> tuple[int, str, str]:
+        proc = subprocess.Popen(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=_clean_env(env_extra),
+            creationflags=CREATE_NO_WINDOW,
+        )
+        with self._lock:
+            self._active_proc = proc
+        try:
+            out, err = proc.communicate(timeout=timeout)
+            return proc.returncode, out, err
+        except subprocess.TimeoutExpired:
+            _kill_process_tree(proc.pid)
+            try:
+                proc.wait(timeout=1)
+            except Exception:
+                pass
+            return -1, "", f"请求超时 ({timeout}s)"
+        except Exception as exc:
+            _kill_process_tree(proc.pid)
+            return -1, "", str(exc)
+        finally:
+            with self._lock:
+                if self._active_proc is proc:
+                    self._active_proc = None
+
+    def _loop(self) -> None:
+        while not self._stop_event.is_set():
+            with self._lock:
+                acc_id = self.state["account_id"]
+                acc_s = self.state["account_short"]
+                gpu = self.state["gpu"]
+                disp = self.state.get("gpu_label") or _accel_label(gpu, bool(self.state.get("high_mem")))
+                high_mem = bool(self.state.get("high_mem", False))
+                sname = self.state["session_name"]
+                interval = int(self.state["interval_sec"])
+                mode = self.state["mode"]
+                self.state["attempt_count"] += 1
+                n = self.state["attempt_count"]
+                self.state["phase"] = "checking"
+                self.state["last_attempt_at"] = datetime.now().strftime("%H:%M:%S")
+                self.state["next_attempt_ts"] = 0.0
+                self.state["last_result"] = f"第 {n} 轮：检查现有会话..."
+
+            tag = f"[{acc_s}·{disp}·{sname}]"
+            with self.manager.backend.lock:
+                cfg_copy = json.loads(json.dumps(self.manager.backend.cfg, ensure_ascii=False))
+
+            prefix, env_extra, err_msg = _account_prefix(cfg_copy, acc_id)
+            if err_msg:
+                with self._lock:
+                    self.state["active"] = False
+                    self.state["phase"] = "failed"
+                    self.state["last_result"] = err_msg
+                self._log_task("err", err_msg)
+                self.manager.add_log("err", f"{tag} {err_msg}")
+                return
+
+            # Pre-check existing session with exact same name
+            rc_s, out_s, _ = self._run_cancellable_cli(prefix + ["sessions"], env_extra=env_extra, timeout=16)
+            if self._stop_event.is_set():
+                return
+            if rc_s == 0:
+                existing = _parse_sessions_output(acc_id, acc_s, out_s)
+                matched = next((s for s in existing if s.name == sname), None)
+                if matched is not None:
+                    hw_disp = _accel_label(matched.hardware or gpu, high_mem)
+                    with self._lock:
+                        self.state["active"] = False
+                        self.state["phase"] = "acquired"
+                        self.state["last_result"] = f"会话 {sname} ({hw_disp}) 已在线"
+                    self._log_task("ok", f"第 {n} 轮检测到会话已在线 ({hw_disp})，自动停止")
+                    self.manager.add_log("ok", f"{tag} 第 {n} 轮检测到会话已在线 ({hw_disp})，自动停止")
+                    self.manager.backend.on_gpu_acquired(acc_id, sname, matched.hardware or gpu, endpoint=matched.endpoint)
+                    return
+
+            with self._lock:
+                self.state["phase"] = "requesting"
+                self.state["last_result"] = f"第 {n} 轮：正在向 Colab 申请 {disp}..."
+            self._log_task("info", f"第 {n} 轮发起申请 {disp}")
+            self.manager.add_log("info", f"{tag} 第 {n} 轮发起申请")
+
+            spec = ACCELERATOR_SPECS.get(gpu, {"kind": "gpu", "high_mem": "no"})
+            cli_cmd = prefix + ["new", "-s", sname]
+            if spec["kind"] == "tpu":
+                cli_cmd += ["--tpu", gpu]
+            else:
+                cli_cmd += ["--gpu", gpu]
+            if high_mem and spec.get("high_mem") != "no":
+                cli_cmd.append("--high-mem")
+
+            req_env = dict(env_extra)
+            req_env["COLAB_CLI_ASSIGN_RETRIES"] = "0"
+            rc, out, err = self._run_cancellable_cli(
+                cli_cmd,
+                env_extra=req_env,
+                timeout=75,
+            )
+            if self._stop_event.is_set():
+                return
+
+            if rc == 0:
+                with self._lock:
+                    self.state["active"] = False
+                    self.state["phase"] = "acquired"
+                    self.state["last_result"] = f"申请成功！已分配 {disp}"
+                self._log_task("ok", f"第 {n} 轮申请成功！已分配 {disp}")
+                self.manager.add_log("ok", f"{tag} 第 {n} 轮申请成功！")
+                self.manager.backend.on_gpu_acquired(acc_id, sname, gpu, endpoint="")
+                return
+
+            reason = _extract_error(out, err, rc)
+            if mode == "once":
+                with self._lock:
+                    self.state["active"] = False
+                    self.state["phase"] = "failed"
+                    self.state["last_result"] = f"失败：{reason}"
+                self._log_task("err", f"第 {n} 轮失败：{reason}")
+                self.manager.add_log("err", f"{tag} 第 {n} 轮失败：{reason}")
+                return
+
+            next_ts = time.time() + interval
+            with self._lock:
+                self.state["phase"] = "waiting"
+                self.state["next_attempt_ts"] = next_ts
+                self.state["last_result"] = f"第 {n} 轮未分配（{reason}），{interval}s 后重试"
+            self._log_task("warn", f"第 {n} 轮未分配：{reason} -> 等 {interval}s")
+            self.manager.add_log("warn", f"{tag} 第 {n} 轮未分配：{reason} -> 等 {interval}s")
+
+            self._wake_event.clear()
+            self._wake_event.wait(timeout=interval)
+
+
+class MultiGpuRequester:
+    """Manages multiple concurrent GPU auto-request tasks across 1–5 accounts."""
+
+    def __init__(self, backend: "MonitorBackend") -> None:
+        self.backend = backend
+        self._lock = threading.Lock()
+        self._tasks: dict[str, GpuRequestTask] = {}
+        self._order: list[str] = []
+        self._logs: collections.deque[dict] = collections.deque(maxlen=80)
+
+    def add_log(self, level: str, text: str) -> None:
+        with self._lock:
+            self._logs.appendleft({
+                "time": datetime.now().strftime("%H:%M:%S"),
+                "level": level,
+                "text": text,
+            })
+
+    def clear_logs(self) -> dict:
+        with self._lock:
+            self._logs.clear()
+        return {"ok": True}
+
+    def add_task(
+        self,
+        account_id: str,
+        gpu: str,
+        interval_sec: int,
+        session_name: str,
+        mode: str = "loop",
+        high_mem: bool = False,
+    ) -> dict:
+        gpu_u = str(gpu or "A100").strip().upper()
+        if gpu_u not in SUPPORTED_GPUS:
+            return {"ok": False, "message": f"不支持的算力型号: {gpu_u}"}
+        spec = ACCELERATOR_SPECS[gpu_u]
+        eff_hm = bool(high_mem) and spec.get("high_mem") != "no"
+        disp = _accel_label(gpu_u, eff_hm)
+        interval = max(15, min(3600, int(interval_sec or 120)))
+        req_mode = "once" if mode == "once" else "loop"
+
+        with self.backend.lock:
+            acc = _find_account(self.backend.cfg, account_id)
+            if acc is None:
+                return {"ok": False, "message": f"账号不存在: {account_id}"}
+            if not acc.get("enabled", True):
+                return {"ok": False, "message": f"账号 {acc.get('name')} 已停用，请先在设置中启用"}
+            acc_short = str(acc.get("short_name") or account_id)
+            sname = _sanitize_session_name(session_name, f"{account_id}_{gpu_u}")
+
+            # Persist last-used defaults
+            self.backend.cfg["req_account"] = account_id
+            self.backend.cfg["req_gpu"] = gpu_u
+            self.backend.cfg["req_high_mem"] = eff_hm
+            self.backend.cfg["req_interval_sec"] = interval
+            self.backend.cfg["req_session_name"] = sname
+            self.backend.cfg["req_mode"] = req_mode
+            self.backend.state["settings"] = json.loads(json.dumps(self.backend.cfg, ensure_ascii=False))
+            save_settings(self.backend.cfg)
+
+        with self._lock:
+            # Prevent duplicate active task with exact same (account_id, session_name)
+            for t in self._tasks.values():
+                st = t.snapshot()
+                if st["active"] and st["account_id"] == account_id and st["session_name"] == sname:
+                    return {"ok": False, "message": f"{acc_short} 已有一个同名会话 {sname} 正在申请中，请换个会话名"}
+            tid = uuid.uuid4().hex[:8]
+            task = GpuRequestTask(
+                self,
+                task_id=tid,
+                account_id=account_id,
+                account_short=acc_short,
+                gpu=gpu_u,
+                high_mem=eff_hm,
+                interval_sec=interval,
+                session_name=sname,
+                mode=req_mode,
+            )
+            self._tasks[tid] = task
+            self._order.insert(0, tid)
+            # Prune old inactive tasks beyond 16
+            if len(self._order) > 16:
+                for old_id in list(self._order)[16:]:
+                    old_t = self._tasks.get(old_id)
+                    if old_t and not old_t.snapshot()["active"]:
+                        self._tasks.pop(old_id, None)
+                        self._order.remove(old_id)
+
+        mode_cn = "循环抢卡" if req_mode == "loop" else "单次申请"
+        self.add_log("info", f"[{acc_short}·{disp}·{sname}] 加入队列（每 {interval}s · {mode_cn}）")
+        task.start()
+        return {"ok": True, "task_id": tid, "session_name": sname}
+
+    def stop_task(self, task_id: str) -> dict:
+        with self._lock:
+            t = self._tasks.get(task_id)
+        if not t:
+            return {"ok": False, "message": "任务不存在"}
+        t.stop(silent=False)
+        return {"ok": True}
+
+    def retry_task(self, task_id: str) -> dict:
+        with self._lock:
+            t = self._tasks.get(task_id)
+        if not t:
+            return {"ok": False, "message": "任务不存在"}
+        ok = t.retry_now()
+        return {"ok": ok, "message": "" if ok else "该任务未在运行"}
+
+    def remove_task(self, task_id: str) -> dict:
+        with self._lock:
+            t = self._tasks.get(task_id)
+        if t:
+            t.stop(silent=True)
+        with self._lock:
+            self._tasks.pop(task_id, None)
+            if task_id in self._order:
+                self._order.remove(task_id)
+        return {"ok": True}
+
+    def stop_all(self, silent: bool = False) -> dict:
+        with self._lock:
+            tasks = list(self._tasks.values())
+        for t in tasks:
+            if t.snapshot()["active"]:
+                t.stop(silent=silent)
+        return {"ok": True}
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            tasks = [self._tasks[tid].snapshot() for tid in self._order if tid in self._tasks]
+            logs = list(self._logs)
+        active_count = sum(1 for t in tasks if t["active"])
+        return {
+            "now_ts": time.time(),
+            "active_count": active_count,
+            "tasks": tasks,
+            "logs": logs,
+        }
+
+
+class MonitorBackend:
+    """Thread-safe multi-account collector with progressive updates, alerts & multi-GPU requester."""
+
+    def __init__(self) -> None:
+        self.cfg = load_settings()
+        self.ledger = UsageLedger()
+        self.alerts = AlertDispatcher()
+        self.lock = threading.Lock()
+        self.window: webview.Window | None = None
+        self.server_url: str = ""
+        self.selected_session_key: str | None = None
+        self.sessions_by_key: dict[str, SessionInfo] = {}
+        self.latest_snaps: dict[str, AccountSnapshot] = {}
+        for a in self.cfg["accounts"]:
+            self.latest_snaps[a["id"]] = AccountSnapshot(
+                a["id"], _account_title(a), str(a.get("short_name") or a["id"]), str(a.get("auth_type", "adc")), bool(a.get("enabled", True))
+            )
+
+        self._seen_accounts: set[str] = set()
+        self._known_sessions: dict[str, dict[str, dict]] = {}
+        self._dedup_acquired: dict[str, float] = {}
+        self._dedup_released: dict[str, float] = {}
+
+        self.histories: dict[str, dict[str, collections.deque]] = {}
+        cached_accs = self._load_accounts_cache()
+        init_accounts = {}
+        for a in self.cfg["accounts"]:
+            aid = a["id"]
+            base = dict(cached_accs.get(aid) or self.latest_snaps[aid].to_dict())
+            base["title"] = _account_title(a)
+            base["short_name"] = str(a.get("short_name") or aid)
+            init_accounts[aid] = base
+
+        self.state: dict = {
+            "loading": True,
+            "paused": False,
+            "updated_at": cached_accs.get("_updated_at", "--:--:--"),
+            "status_level": "busy",
+            "status_text": "正在刷新多账号余额与会话...",
+            "settings": json.loads(json.dumps(self.cfg, ensure_ascii=False)),
+            "account_order": [a["id"] for a in self.cfg["accounts"]],
+            "accounts": init_accounts,
+            "all_sessions": [],
+            "selected_session_key": None,
+            "telemetry": None,
+            "telemetry_error": "",
+            "history": self._history_snapshot(None),
+            "ledger": self.ledger.payload(self.cfg["accounts"]),
+        }
+        self.requester = MultiGpuRequester(self)
+        self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._refresh_in_flight = False
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def _load_accounts_cache(self) -> dict:
+        p = _cache_file()
+        if not p.is_file():
+            return {}
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_accounts_cache(self, accounts_dict: dict[str, dict], updated_at: str) -> None:
+        try:
+            p = _cache_file()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            payload = dict(accounts_dict)
+            payload["_updated_at"] = updated_at
+            tmp = p.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, p)
+        except Exception:
+            pass
+
+    def _get_hist_buf(self, key: str) -> dict[str, collections.deque]:
+        if key not in self.histories:
+            self.histories[key] = {
+                "labels": collections.deque(maxlen=60),
+                "gpu_util": collections.deque(maxlen=60),
+                "vram_pct": collections.deque(maxlen=60),
+                "power_w": collections.deque(maxlen=60),
+                "temp_c": collections.deque(maxlen=60),
+            }
+        return self.histories[key]
+
+    def _history_snapshot(self, key: str | None = None) -> dict:
+        k = key if key is not None else self.selected_session_key
+        if not k or k not in self.histories:
+            return {"labels": [], "gpu_util": [], "vram_pct": [], "power_w": [], "temp_c": []}
+        return {m: list(dq) for m, dq in self.histories[k].items()}
+
+    def shutdown(self) -> None:
+        self._stop_event.set()
+        self._wake_event.set()
+        self.requester.stop_all(silent=True)
+        self.alerts.shutdown()
+
+    def _should_announce(self, cache: dict[str, float], keys: list[str], ttl: float = 150.0) -> bool:
+        now = time.time()
+        expired = [k for k, ts in cache.items() if now - ts > ttl]
+        for k in expired:
+            cache.pop(k, None)
+        for k in keys:
+            if k and k in cache:
+                return False
+        for k in keys:
+            if k:
+                cache[k] = now
+        return True
+
+    def _emit_acquired_alert(self, account_id: str, session_name: str, hardware: str, endpoint: str = "") -> None:
+        with self.lock:
+            en_n = bool(self.cfg.get("notify_enabled", True))
+            en_v = bool(self.cfg.get("voice_enabled", True))
+            acc = _account_short(self.cfg, account_id)
+            dedup_keys = [f"ep:{endpoint}" if endpoint else "", f"nm:{account_id}:{session_name}"]
+            if not self._should_announce(self._dedup_acquired, dedup_keys):
+                return
+        hw_lbl = _accel_label(hardware or "GPU")
+        hw_voice = _accel_voice(hardware or "GPU")
+        self.alerts.emit(
+            kind="acquired",
+            title="Colab 算力已申请成功",
+            body=f"{acc} 已申请到 {hw_lbl}。",
+            voice_text=f"{acc}，{hw_voice}申请成功",
+            enable_notify=en_n,
+            enable_voice=en_v,
+        )
+
+    def _emit_released_alert(self, account_id: str, session_name: str, hardware: str, endpoint: str = "") -> None:
+        with self.lock:
+            en_n = bool(self.cfg.get("notify_enabled", True))
+            en_v = bool(self.cfg.get("voice_enabled", True))
+            acc = _account_short(self.cfg, account_id)
+            dedup_keys = [f"ep:{endpoint}" if endpoint else "", f"nm:{account_id}:{session_name}"]
+            if not self._should_announce(self._dedup_released, dedup_keys):
+                return
+        hw_lbl = _accel_label(hardware or "GPU")
+        hw_voice = _accel_voice(hardware or "GPU")
+        self.alerts.emit(
+            kind="released",
+            title="Colab 算力已释放停用",
+            body=f"{acc} 的 {hw_lbl} 已释放，不再计费。",
+            voice_text=f"{acc}，{hw_voice}已释放",
+            enable_notify=en_n,
+            enable_voice=en_v,
+        )
+
+    def on_gpu_acquired(self, account_id: str, session_name: str, hardware: str, endpoint: str = "") -> None:
+        self._emit_acquired_alert(account_id, session_name, hardware, endpoint=endpoint)
+        with self.lock:
+            self.selected_session_key = f"{account_id}:{session_name}"
+        self.trigger_refresh()
+
+    def _check_session_transitions(self, snap: AccountSnapshot) -> None:
+        if not snap.ok:
+            return
+        acc_id = snap.account_id
+        cur_map = {
+            s.endpoint: {"account_id": acc_id, "name": s.name, "hardware": s.hardware, "endpoint": s.endpoint}
+            for s in snap.sessions
+        }
+        acquired_events = []
+        released_events = []
+        with self.lock:
+            if acc_id not in self._seen_accounts:
+                self._seen_accounts.add(acc_id)
+                self._known_sessions[acc_id] = cur_map
+                return
+            prev_map = self._known_sessions.get(acc_id, {})
+            for ep, info in cur_map.items():
+                if ep not in prev_map:
+                    acquired_events.append(info)
+            for ep, info in prev_map.items():
+                if ep not in cur_map:
+                    released_events.append(info)
+            self._known_sessions[acc_id] = cur_map
+
+        for info in acquired_events:
+            self._emit_acquired_alert(info["account_id"], info["name"], info["hardware"], endpoint=info["endpoint"])
+        for info in released_events:
+            self._emit_released_alert(info["account_id"], info["name"], info["hardware"], endpoint=info["endpoint"])
+
+    def _loop(self) -> None:
+        time.sleep(0.35)
+        while not self._stop_event.is_set():
+            with self.lock:
+                paused = bool(self.state["paused"])
+                interval = max(8, int(self.cfg.get("refresh_sec", 20)))
+            if not paused:
+                self._do_refresh()
+            self._wake_event.clear()
+            self._wake_event.wait(timeout=interval)
+
+    def _apply_partial_account(self, snap: AccountSnapshot, account_order: list[str]) -> None:
+        self._check_session_transitions(snap)
+        with self.lock:
+            self.latest_snaps[snap.account_id] = snap
+            self.state["accounts"][snap.account_id] = snap.to_dict()
+            all_sess: list[SessionInfo] = []
+            for aid in account_order:
+                sp = self.latest_snaps.get(aid)
+                if sp and sp.enabled:
+                    all_sess.extend(sp.sessions)
+            self.sessions_by_key = {s.key: s for s in all_sess}
+            self.state["all_sessions"] = [s.to_dict() for s in all_sess]
+            self.state["updated_at"] = datetime.now().strftime("%H:%M:%S")
+
+    def _do_refresh(self) -> None:
+        with self.lock:
+            if self._refresh_in_flight:
+                return
+            self._refresh_in_flight = True
+            self.state["loading"] = True
+            self.state["status_level"] = "busy"
+            cfg_copy = json.loads(json.dumps(self.cfg, ensure_ascii=False))
+            accs = list(cfg_copy.get("accounts", []))
+            enabled_accs = [a for a in accs if a.get("enabled", True)]
+            account_order = [a["id"] for a in accs]
+            self.state["account_order"] = account_order
+            # Remove deleted accounts from live map
+            for stale in list(self.state["accounts"].keys()):
+                if stale not in account_order:
+                    self.state["accounts"].pop(stale, None)
+                    self.latest_snaps.pop(stale, None)
+            self.state["status_text"] = f"正在并发同步 {len(enabled_accs)} 个账号状态..."
+            prev_key = self.selected_session_key
+            log_path = str(cfg_copy.get("log_path") or "auto")
+
+        t0 = time.monotonic()
+        try:
+            results: dict[str, AccountSnapshot] = {}
+            for a in accs:
+                if not a.get("enabled", True):
+                    sp = AccountSnapshot(a["id"], _account_title(a), str(a.get("short_name") or a["id"]), str(a.get("auth_type", "adc")), False, error="已停用")
+                    results[a["id"]] = sp
+                    self._apply_partial_account(sp, account_order)
+
+            if enabled_accs:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(MAX_ACCOUNTS, len(enabled_accs))) as ex:
+                    fut_map = {ex.submit(fetch_account_snapshot, cfg_copy, a): a for a in enabled_accs}
+                    for fut in concurrent.futures.as_completed(fut_map):
+                        a = fut_map[fut]
+                        aid = a["id"]
+                        try:
+                            snap = fut.result()
+                        except Exception as exc:
+                            snap = AccountSnapshot(aid, _account_title(a), str(a.get("short_name") or aid), ok=False, error=str(exc))
+                        results[aid] = snap
+                        self._apply_partial_account(snap, account_order)
+
+            all_sessions: list[SessionInfo] = []
+            for aid in account_order:
+                sp = results.get(aid)
+                if sp and sp.enabled:
+                    all_sessions.extend(sp.sessions)
+
+            target = None
+            if prev_key:
+                for s in all_sessions:
+                    if s.key == prev_key:
+                        target = s
+                        break
+            if target is None and all_sessions:
+                target = all_sessions[0]
+
+            now_str = datetime.now().strftime("%H:%M:%S")
+            with self.lock:
+                self.selected_session_key = target.key if target else None
+                self.state["selected_session_key"] = self.selected_session_key
+                self.state["history"] = self._history_snapshot(self.selected_session_key)
+                self.state["updated_at"] = now_str
+                ok_snaps = {aid: sp.to_dict() for aid, sp in results.items() if sp.ok}
+                if ok_snaps:
+                    self._save_accounts_cache(ok_snaps, now_str)
+                if target is None:
+                    self.state["telemetry"] = None
+                    self.state["telemetry_error"] = ""
+                    any_ok = any(sp.ok for sp in results.values())
+                    dt = time.monotonic() - t0
+                    self.state["status_level"] = "ok" if any_ok else "err"
+                    self.state["status_text"] = (
+                        f"{len(ok_snaps)}/{len(enabled_accs)} 账号在线 · 当前无运行中的 GPU 会话 ({dt:.1f}s)"
+                        if any_ok
+                        else "账号查询失败，请检查代理或凭据路径"
+                    )
+                    self.ledger.update(results, None, None)
+                    self.state["ledger"] = self.ledger.payload(accs)
+                else:
+                    self.state["status_text"] = f"账号已更新 · 正在采集 {target.label} 遥测..."
+
+            if target is not None:
+                telemetry, tel_err = fetch_session_telemetry(cfg_copy, target, log_path)
+                now_str = datetime.now().strftime("%H:%M:%S")
+                dt = time.monotonic() - t0
+                with self.lock:
+                    self.state["updated_at"] = now_str
+                    self.state["telemetry_error"] = tel_err
+                    if telemetry:
+                        self.state["telemetry"] = telemetry
+                        gpu = telemetry.get("gpu") or {}
+                        ug = gpu.get("util_gpu")
+                        mu = gpu.get("mem_used_mib")
+                        mt = gpu.get("mem_total_mib")
+                        vram_pct = round(100.0 * mu / mt, 1) if (mu is not None and mt) else None
+                        pw = gpu.get("power_draw_w")
+                        tc = gpu.get("temp_c")
+                        hbuf = self._get_hist_buf(target.key)
+                        hbuf["labels"].append(now_str)
+                        hbuf["gpu_util"].append(ug if ug is not None else 0.0)
+                        hbuf["vram_pct"].append(vram_pct if vram_pct is not None else 0.0)
+                        hbuf["power_w"].append(pw if pw is not None else 0.0)
+                        hbuf["temp_c"].append(tc if tc is not None else 0.0)
+                        self.state["status_level"] = "ok"
+                        self.state["status_text"] = f"监控正常 · {target.label} ({dt:.1f}s)"
+                    else:
+                        self.state["status_level"] = "warn"
+                        self.state["status_text"] = tel_err or "遥测超时，下轮自动重试"
+                    self.ledger.update(results, target, telemetry)
+                    self.state["history"] = self._history_snapshot(target.key)
+                    self.state["ledger"] = self.ledger.payload(accs)
+        finally:
+            with self.lock:
+                self.state["loading"] = False
+                self._refresh_in_flight = False
+
+    def get_state(self) -> dict:
+        with self.lock:
+            snap = json.loads(json.dumps(self.state, ensure_ascii=False))
+            snap["server_url"] = self.server_url
+        snap["requester"] = self.requester.snapshot()
+        snap["alerts"] = self.alerts.snapshot()
+        return snap
+
+    def trigger_refresh(self) -> dict:
+        self._wake_event.set()
+        threading.Thread(target=self._do_refresh, daemon=True).start()
+        return {"ok": True}
+
+    def toggle_pause(self) -> dict:
+        with self.lock:
+            self.state["paused"] = not bool(self.state["paused"])
+            paused = self.state["paused"]
+            if paused:
+                self.state["status_level"] = "warn"
+                self.state["status_text"] = "已暂停自动刷新"
+        if not paused:
+            self._wake_event.set()
+        return {"paused": paused}
+
+    def set_interval(self, seconds: int) -> dict:
+        sec = max(8, min(300, int(seconds)))
+        with self.lock:
+            self.cfg["refresh_sec"] = sec
+            self.state["settings"] = json.loads(json.dumps(self.cfg, ensure_ascii=False))
+            save_settings(self.cfg)
+        self._wake_event.set()
+        return {"refresh_sec": sec}
+
+    def set_log_path(self, log_path: str) -> dict:
+        lp = (log_path or "auto").strip() or "auto"
+        with self.lock:
+            self.cfg["log_path"] = lp
+            self.state["settings"] = json.loads(json.dumps(self.cfg, ensure_ascii=False))
+            save_settings(self.cfg)
+        self.trigger_refresh()
+        return {"log_path": lp}
+
+    def set_alert_config(self, voice_enabled: bool | None = None, notify_enabled: bool | None = None) -> dict:
+        with self.lock:
+            if voice_enabled is not None:
+                self.cfg["voice_enabled"] = bool(voice_enabled)
+            if notify_enabled is not None:
+                self.cfg["notify_enabled"] = bool(notify_enabled)
+            self.state["settings"] = json.loads(json.dumps(self.cfg, ensure_ascii=False))
+            save_settings(self.cfg)
+            return {
+                "ok": True,
+                "voice_enabled": self.cfg["voice_enabled"],
+                "notify_enabled": self.cfg["notify_enabled"],
+            }
+
+    def test_alert(self, kind: str = "acquired", account_id: str | None = None, gpu: str | None = None) -> dict:
+        with self.lock:
+            en_n = bool(self.cfg.get("notify_enabled", True))
+            en_v = bool(self.cfg.get("voice_enabled", True))
+            acc = _account_short(self.cfg, account_id or self.cfg.get("req_account", "acc1"))
+            hw_code = str(gpu or self.cfg.get("req_gpu", "A100")).upper()
+        hw_lbl = _accel_label(hw_code)
+        hw_voice = _accel_voice(hw_code)
+        if kind == "released":
+            self.alerts.emit(
+                kind="released",
+                title="Colab 算力已释放停用",
+                body=f"{acc} 的 {hw_lbl} 已释放，不再计费。",
+                voice_text=f"{acc}，{hw_voice}已释放",
+                enable_notify=en_n,
+                enable_voice=en_v,
+            )
+        else:
+            self.alerts.emit(
+                kind="acquired",
+                title="Colab 算力已申请成功",
+                body=f"{acc} 已申请到 {hw_lbl}。",
+                voice_text=f"{acc}，{hw_voice}申请成功",
+                enable_notify=en_n,
+                enable_voice=en_v,
+            )
+        return {"ok": True}
+
+    def open_in_browser(self) -> dict:
+        if self.server_url:
+            try:
+                webbrowser.open(self.server_url)
+                return {"ok": True, "url": self.server_url}
+            except Exception as exc:
+                return {"ok": False, "message": str(exc)}
+        return {"ok": False, "message": "本地服务未就绪"}
+
+    def select_session(self, key: str) -> dict:
+        with self.lock:
+            if key in self.sessions_by_key and key != self.selected_session_key:
+                self.selected_session_key = key
+                self.state["selected_session_key"] = key
+                self.state["history"] = self._history_snapshot(key)
+        self.trigger_refresh()
+        return {"selected": key}
+
+    def save_user_settings(self, updated: dict) -> dict:
+        with self.lock:
+            for k in ("colab_exe", "log_path"):
+                if k in updated and isinstance(updated[k], str) and updated[k].strip():
+                    self.cfg[k] = updated[k].strip()
+            if isinstance(updated.get("accounts"), list) and len(updated["accounts"]) > 0:
+                norm_accs = _normalize_accounts(updated["accounts"])
+                self.cfg["accounts"] = norm_accs
+                self.state["account_order"] = [a["id"] for a in norm_accs]
+                for a in norm_accs:
+                    if a["id"] not in self.state["accounts"]:
+                        sp = AccountSnapshot(a["id"], _account_title(a), a["short_name"], a["auth_type"], a["enabled"])
+                        self.latest_snaps[a["id"]] = sp
+                        self.state["accounts"][a["id"]] = sp.to_dict()
+            self.state["settings"] = json.loads(json.dumps(self.cfg, ensure_ascii=False))
+            self.state["ledger"] = self.ledger.payload(self.cfg["accounts"])
+            save_settings(self.cfg)
+        self.trigger_refresh()
+        return {"ok": True, "settings": self.state["settings"]}
+
+    def stop_session(self, key: str) -> dict:
+        with self.lock:
+            sess = self.sessions_by_key.get(key)
+            cfg_copy = json.loads(json.dumps(self.cfg, ensure_ascii=False))
+        if not sess:
+            return {"ok": False, "message": "未找到对应的活跃会话"}
+        ok, msg = stop_remote_session(cfg_copy, sess)
+        if ok:
+            self._emit_released_alert(sess.account_id, sess.name, sess.hardware, endpoint=sess.endpoint)
+        self.trigger_refresh()
+        return {"ok": ok, "message": msg, "label": sess.label}
+
+    def stop_all_sessions(self) -> dict:
+        with self.lock:
+            sessions = list(self.sessions_by_key.values())
+            cfg_copy = json.loads(json.dumps(self.cfg, ensure_ascii=False))
+        if not sessions:
+            return {"ok": True, "stopped": 0, "failed": 0}
+        stopped = 0
+        failed = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(sessions))) as ex:
+            futs = [(ex.submit(stop_remote_session, cfg_copy, s), s) for s in sessions]
+            for fut, s in futs:
+                try:
+                    ok, _ = fut.result()
+                except Exception:
+                    ok = False
+                if ok:
+                    stopped += 1
+                    self._emit_released_alert(s.account_id, s.name, s.hardware, endpoint=s.endpoint)
+                else:
+                    failed += 1
+        self.trigger_refresh()
+        return {"ok": failed == 0, "stopped": stopped, "failed": failed}
+
+    def clear_ended_history(self) -> dict:
+        with self.lock:
+            removed = self.ledger.clear_ended()
+            self.state["ledger"] = self.ledger.payload(self.cfg["accounts"])
+        return {"ok": True, "removed": removed}
+
+    def browse_file(self) -> str:
+        if self.window is None:
+            return ""
+        try:
+            res = self.window.create_file_dialog(webview.OPEN_DIALOG, allow_multiple=False)
+            if res and len(res) > 0:
+                return str(res[0])
+        except Exception:
+            pass
+        return ""
+
+    def export_history_csv(self) -> dict:
+        if self.window is None:
+            return {"ok": False, "message": "窗口未就绪"}
+        try:
+            default_name = f"colab_usage_history_{datetime.now().strftime('%Y%m%d_%H%M')}.csv"
+            res = self.window.create_file_dialog(
+                webview.SAVE_DIALOG,
+                save_filename=default_name,
+                file_types=("CSV 表格 (*.csv)",),
+            )
+            if not res:
+                return {"ok": False, "cancelled": True}
+            dst = Path(res[0] if isinstance(res, (list, tuple)) else res)
+            if dst.suffix.lower() != ".csv":
+                dst = dst.with_suffix(".csv")
+            with self.lock:
+                n = self.ledger.export_csv(dst)
+            return {"ok": True, "path": str(dst), "rows": n}
+        except Exception as exc:
+            return {"ok": False, "message": str(exc)}
+
+
+class DialogBridge:
+    """Minimal js_api used ONLY for native OS open/save file dialogs (zero polling traffic)."""
+
+    def __init__(self, backend: MonitorBackend) -> None:
+        self._b = backend
+
+    def browse_file(self) -> str:
+        return self._b.browse_file()
+
+    def export_history_csv(self) -> dict:
+        return self._b.export_history_csv()
+
+
+class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def start_local_server(backend: MonitorBackend) -> tuple[ThreadedHTTPServer, int]:
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def _send_json(self, obj: dict, status: int = 200) -> None:
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json(self) -> dict:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length <= 0:
+                return {}
+            raw = self.rfile.read(length).decode("utf-8", errors="replace")
+            try:
+                val = json.loads(raw)
+                return val if isinstance(val, dict) else {}
+            except Exception:
+                return {}
+
+        def do_GET(self):
+            if self.path == "/" or self.path.startswith("/?"):
+                body = HTML_UI.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path.startswith("/api/state"):
+                self._send_json(backend.get_state())
+            else:
+                self.send_error(404)
+
+        def do_POST(self):
+            data = self._read_json()
+            if self.path == "/api/refresh":
+                self._send_json(backend.trigger_refresh())
+            elif self.path == "/api/toggle_pause":
+                self._send_json(backend.toggle_pause())
+            elif self.path == "/api/set_interval":
+                self._send_json(backend.set_interval(int(data.get("seconds", 20))))
+            elif self.path == "/api/set_log_path":
+                self._send_json(backend.set_log_path(str(data.get("log_path", "auto"))))
+            elif self.path == "/api/select_session":
+                self._send_json(backend.select_session(str(data.get("key", ""))))
+            elif self.path == "/api/save_settings":
+                self._send_json(backend.save_user_settings(data))
+            elif self.path == "/api/stop_session":
+                self._send_json(backend.stop_session(str(data.get("key", ""))))
+            elif self.path == "/api/stop_all_sessions":
+                self._send_json(backend.stop_all_sessions())
+            elif self.path == "/api/clear_ended":
+                self._send_json(backend.clear_ended_history())
+            elif self.path == "/api/open_browser":
+                self._send_json(backend.open_in_browser())
+            elif self.path == "/api/alerts/config":
+                self._send_json(
+                    backend.set_alert_config(
+                        voice_enabled=data.get("voice_enabled"),
+                        notify_enabled=data.get("notify_enabled"),
+                    )
+                )
+            elif self.path == "/api/alerts/test":
+                self._send_json(
+                    backend.test_alert(
+                        kind=str(data.get("kind", "acquired")),
+                        account_id=data.get("account_id"),
+                        gpu=data.get("gpu"),
+                    )
+                )
+            elif self.path == "/api/requester/add":
+                self._send_json(
+                    backend.requester.add_task(
+                        account_id=str(data.get("account_id", "acc1")),
+                        gpu=str(data.get("gpu", "A100")),
+                        interval_sec=int(data.get("interval_sec", 120)),
+                        session_name=str(data.get("session_name", "colab_a100")),
+                        mode=str(data.get("mode", "loop")),
+                        high_mem=bool(data.get("high_mem", False)),
+                    )
+                )
+            elif self.path == "/api/requester/stop_task":
+                self._send_json(backend.requester.stop_task(str(data.get("task_id", ""))))
+            elif self.path == "/api/requester/retry_task":
+                self._send_json(backend.requester.retry_task(str(data.get("task_id", ""))))
+            elif self.path == "/api/requester/remove_task":
+                self._send_json(backend.requester.remove_task(str(data.get("task_id", ""))))
+            elif self.path == "/api/requester/stop_all":
+                self._send_json(backend.requester.stop_all(silent=False))
+            elif self.path == "/api/requester/clear_logs":
+                self._send_json(backend.requester.clear_logs())
+            else:
+                self.send_error(404)
+
+    try:
+        srv = ThreadedHTTPServer(("127.0.0.1", PREFERRED_PORT), Handler)
+    except OSError:
+        srv = ThreadedHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    backend.server_url = f"http://127.0.0.1:{port}/"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, port
+
+
+HTML_UI = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Colab Pro 算力监控看板</title>
+<style>
+  :root {
+    --bg-canvas: linear-gradient(145deg, #F5F7FB 0%, #EDF2F8 52%, #F3F6FA 100%);
+    --glass-surface: rgba(255, 255, 255, 0.80);
+    --glass-surface-strong: rgba(255, 255, 255, 0.96);
+    --glass-sub: rgba(241, 245, 249, 0.74);
+    --glass-pill: rgba(255, 255, 255, 0.90);
+    --glass-rim: linear-gradient(135deg, rgba(255,255,255,1) 0%, rgba(255,255,255,0.68) 45%, rgba(203,213,225,0.45) 100%);
+    --glass-shadow: 0 8px 26px rgba(15, 23, 42, 0.055), 0 1px 2px rgba(15, 23, 42, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.96);
+    --divider: rgba(15, 23, 42, 0.075);
+
+    --text-1: #0F172A;
+    --text-2: #475569;
+    --text-3: #8A99AE;
+
+    --ios-blue: #007AFF;
+    --ios-indigo: #5856D6;
+    --ios-green: #16A34A;
+    --ios-amber: #D97706;
+    --ios-red: #E11D48;
+    --ios-teal: #0891B2;
+
+    --radius-card: 22px;
+    --radius-pill: 999px;
+    --font-ui: "SF Pro Display", "SF Pro Text", "PingFang SC", "Microsoft YaHei UI", -apple-system, sans-serif;
+    --font-mono: "SF Mono", "Cascadia Code", "Consolas", monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+  html, body {
+    width: 100%; height: 100%;
+    background: var(--bg-canvas);
+    color: var(--text-1);
+    font-family: var(--font-ui);
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .aurora-bg { position: fixed; inset: 0; z-index: 0; overflow: hidden; pointer-events: none; }
+  .orb { position: absolute; border-radius: 50%; filter: blur(110px); }
+  .orb-1 { width: 520px; height: 520px; top: -180px; left: -120px; background: rgba(56, 189, 248, 0.15); }
+  .orb-2 { width: 540px; height: 540px; top: -140px; right: -120px; background: rgba(129, 140, 248, 0.13); }
+  .orb-3 { width: 460px; height: 460px; bottom: -200px; left: 32%; background: rgba(52, 211, 153, 0.11); }
+
+  .app-shell {
+    position: relative; z-index: 2;
+    height: 100vh; width: 100vw;
+    display: flex; flex-direction: column;
+    padding: 14px 18px 16px;
+    gap: 12px;
+    overflow-y: auto;
+  }
+
+  .glass {
+    position: relative;
+    background: var(--glass-surface);
+    backdrop-filter: blur(26px) saturate(160%);
+    -webkit-backdrop-filter: blur(26px) saturate(160%);
+    border-radius: var(--radius-card);
+    box-shadow: var(--glass-shadow);
+    overflow: hidden;
+  }
+  .glass::before {
+    content: "";
+    position: absolute; inset: 0; border-radius: inherit; padding: 1px;
+    background: var(--glass-rim);
+    -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    pointer-events: none;
+    z-index: 3;
+  }
+  .glass > * { position: relative; z-index: 2; }
+
+  .topbar {
+    display: flex; flex-direction: column; gap: 7px;
+    padding: 10px 15px 9px; border-radius: 20px; flex-shrink: 0;
+  }
+  .topbar-main {
+    display: flex; align-items: center; justify-content: space-between;
+    flex-wrap: wrap; gap: 8px 12px; width: 100%;
+  }
+  .topbar-sub {
+    display: flex; align-items: center; justify-content: space-between;
+    flex-wrap: wrap; gap: 6px 12px; width: 100%;
+    padding-top: 7px; border-top: 1px solid var(--divider);
+  }
+  .topbar-status-left { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+  .brand-left { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; min-width: 0; }
+  .status-orb {
+    width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0;
+    background: var(--ios-green); box-shadow: 0 0 0 4px rgba(22, 163, 74, 0.16);
+    transition: all 0.3s ease;
+  }
+  .status-orb.busy { background: var(--ios-blue); box-shadow: 0 0 0 4px rgba(0, 122, 255, 0.18); }
+  .status-orb.warn { background: var(--ios-amber); box-shadow: 0 0 0 4px rgba(217, 119, 6, 0.18); }
+  .status-orb.err { background: var(--ios-red); box-shadow: 0 0 0 4px rgba(225, 29, 72, 0.18); }
+
+  .brand-title { font-size: 14.5px; font-weight: 700; letter-spacing: -0.2px; white-space: nowrap; }
+  .status-chip {
+    font-size: 11.5px; color: var(--text-2);
+    background: var(--glass-sub); border: 1px solid var(--divider);
+    padding: 3.5px 11px; border-radius: var(--radius-pill);
+    line-height: 1.35; word-break: break-word;
+  }
+  .req-live-pill {
+    display: none; align-items: center; gap: 6px;
+    font-size: 11.5px; font-weight: 600; color: var(--ios-blue);
+    background: rgba(0, 122, 255, 0.10); border: 1px solid rgba(0, 122, 255, 0.25);
+    padding: 3.5px 11px; border-radius: var(--radius-pill);
+    cursor: pointer; white-space: nowrap;
+  }
+  .req-live-pill.show { display: inline-flex; }
+  .pulse-dot {
+    width: 7px; height: 7px; border-radius: 50%; background: var(--ios-blue);
+    animation: pulseDot 1.4s ease-in-out infinite;
+  }
+  @keyframes pulseDot {
+    0%, 100% { transform: scale(1); opacity: 1; }
+    50% { transform: scale(1.45); opacity: 0.45; }
+  }
+
+  .controls-right { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+  .ts-label { font-size: 11.5px; color: var(--text-3); font-family: var(--font-mono); white-space: nowrap; }
+
+  .segmented {
+    display: inline-flex; align-items: center; flex-wrap: wrap;
+    background: rgba(15, 23, 42, 0.055); border: 1px solid rgba(15, 23, 42, 0.06);
+    border-radius: var(--radius-pill); padding: 2.5px; gap: 2px;
+  }
+  .seg-btn {
+    border: none; background: transparent; color: var(--text-2);
+    font-family: inherit; font-size: 11.5px; font-weight: 600;
+    padding: 4.5px 11px; border-radius: var(--radius-pill);
+    cursor: pointer; transition: all 0.2s ease; white-space: nowrap;
+    display: inline-flex; align-items: center; gap: 5px;
+  }
+  .seg-btn:hover { color: var(--text-1); }
+  .seg-btn.active { background: #FFFFFF; color: var(--text-1); box-shadow: 0 2px 8px rgba(15, 23, 42, 0.09); }
+
+  .pill-btn {
+    border: 1px solid rgba(15, 23, 42, 0.09); background: var(--glass-pill);
+    color: var(--text-1); font-family: inherit; font-size: 12px; font-weight: 600;
+    padding: 5.5px 11px; border-radius: var(--radius-pill);
+    cursor: pointer; transition: all 0.2s ease; white-space: nowrap;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  }
+  .pill-btn:hover:not(:disabled) { background: #FFFFFF; transform: translateY(-0.5px); box-shadow: 0 4px 12px rgba(15, 23, 42, 0.08); }
+  .pill-btn:disabled { opacity: 0.42; cursor: not-allowed; }
+  .pill-btn.primary {
+    background: linear-gradient(180deg, #1E88FF 0%, #007AFF 100%);
+    border-color: rgba(0, 122, 255, 0.35); color: #FFFFFF;
+    box-shadow: 0 4px 12px rgba(0, 122, 255, 0.24);
+  }
+  .pill-btn.danger { background: rgba(225, 29, 72, 0.08); border-color: rgba(225, 29, 72, 0.22); color: var(--ios-red); }
+  .pill-btn.danger:hover:not(:disabled) { background: rgba(225, 29, 72, 0.16); }
+  .pill-btn.voice-on { background: rgba(22, 163, 74, 0.09); border-color: rgba(22, 163, 74, 0.26); color: var(--ios-green); }
+  .pill-btn.voice-off { background: rgba(100, 116, 139, 0.08); border-color: rgba(100, 116, 139, 0.22); color: var(--text-3); }
+  .pill-btn.xs { padding: 2.5px 8px; font-size: 11px; }
+
+  .hidden { display: none !important; }
+  .view-pane { display: flex; flex-direction: column; gap: 12px; flex: 1; min-height: 0; }
+  .view-pane.hidden { display: none !important; }
+
+  .accounts-band {
+    display: flex; align-items: stretch; gap: 12px; flex-shrink: 0; min-width: 0;
+  }
+  .accounts-scroll-shell {
+    flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px;
+  }
+  .accounts-scroll-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 4px; font-size: 11px; color: var(--text-3);
+  }
+  .accounts-track {
+    display: flex; flex-wrap: nowrap; gap: 12px;
+    overflow-x: auto; overflow-y: hidden;
+    padding: 1px 2px 10px 2px;
+    scroll-behavior: smooth;
+  }
+  .accounts-track::-webkit-scrollbar { height: 9px; }
+  .accounts-track::-webkit-scrollbar-track {
+    background: rgba(15, 23, 42, 0.06); border-radius: 99px;
+  }
+  .accounts-track::-webkit-scrollbar-thumb {
+    background: rgba(0, 122, 255, 0.34); border-radius: 99px;
+    border: 2px solid transparent; background-clip: content-box;
+  }
+  .accounts-track::-webkit-scrollbar-thumb:hover {
+    background: rgba(0, 122, 255, 0.58); background-clip: content-box;
+  }
+  .accounts-track .acc-card { flex: 1 0 285px; min-width: 280px; }
+  .global-summary-wrap { flex: 0 0 328px; display: flex; flex-direction: column; }
+  .global-summary-wrap .acc-card { flex: 1; }
+  .acc-card { padding: 14px 16px 13px; display: flex; flex-direction: column; gap: 7px; }
+
+  .gpu-switch-strip {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+    padding: 7px 10px; border-radius: 13px;
+    background: var(--glass-sub); border: 1px solid var(--divider);
+  }
+  .gpu-switch-pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 8px 4px 10px; border-radius: 99px;
+    background: rgba(255, 255, 255, 0.90); border: 1px solid rgba(15, 23, 42, 0.09);
+    font-size: 11.5px; font-weight: 700; color: var(--text-2);
+    cursor: pointer; transition: all 0.18s ease;
+  }
+  .gpu-switch-pill:hover { border-color: rgba(0, 122, 255, 0.45); color: var(--text-1); }
+  .gpu-switch-pill.active {
+    background: rgba(0, 122, 255, 0.12); border-color: var(--ios-blue); color: var(--ios-blue);
+    box-shadow: 0 0 0 2px rgba(0, 122, 255, 0.12);
+  }
+
+  /* Browser-style Request Tab Strip */
+  .req-tabbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 7px 12px; border-radius: 18px; flex-shrink: 0;
+  }
+  .req-tabs-scroll {
+    display: flex; align-items: center; gap: 6px; overflow-x: auto; flex: 1; min-width: 0;
+    padding-bottom: 2px;
+  }
+  .req-tab {
+    display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;
+    padding: 6px 10px 6px 12px; border-radius: 12px;
+    background: rgba(15, 23, 42, 0.045); border: 1px solid transparent;
+    font-size: 12px; font-weight: 600; color: var(--text-2);
+    cursor: pointer; transition: all 0.16s ease; white-space: nowrap;
+  }
+  .req-tab:hover { background: rgba(255, 255, 255, 0.78); color: var(--text-1); }
+  .req-tab.active {
+    background: #FFFFFF; color: var(--text-1);
+    border-color: rgba(0, 122, 255, 0.28);
+    box-shadow: 0 2px 10px rgba(15, 23, 42, 0.08);
+  }
+  .req-tab-close {
+    border: none; background: transparent; color: var(--text-3);
+    font-size: 13px; line-height: 1; width: 18px; height: 18px;
+    border-radius: 50%; cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+  }
+  .req-tab-close:hover { background: rgba(225, 29, 72, 0.14); color: var(--ios-red); }
+  .req-tab-new {
+    border: 1px dashed rgba(0, 122, 255, 0.42); background: rgba(0, 122, 255, 0.06);
+    color: var(--ios-blue); font-family: inherit; font-size: 12px; font-weight: 700;
+    padding: 6px 12px; border-radius: 12px; cursor: pointer; flex-shrink: 0; white-space: nowrap;
+  }
+  .req-tab-new.active {
+    background: var(--ios-blue); color: #FFFFFF; border-style: solid;
+  }
+  .req-hero {
+    background: var(--glass-sub); border: 1px solid rgba(255, 255, 255, 0.92);
+    border-radius: 18px; padding: 15px 17px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .req-countdown {
+    font-size: 30px; font-weight: 800; font-family: var(--font-mono);
+    letter-spacing: -1px; color: var(--ios-blue); line-height: 1.08;
+  }
+  .req-countdown.ok { color: var(--ios-green); }
+  .req-countdown.idle { color: var(--text-3); }
+  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+  .card-title { font-size: 13px; font-weight: 700; color: var(--text-1); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .badge {
+    font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: var(--radius-pill);
+    background: rgba(15, 23, 42, 0.055); color: var(--text-2); white-space: nowrap;
+  }
+  .badge.ok { background: rgba(22, 163, 74, 0.11); color: var(--ios-green); }
+  .badge.burn { background: rgba(217, 119, 6, 0.13); color: var(--ios-amber); }
+  .badge.err { background: rgba(225, 29, 72, 0.11); color: var(--ios-red); }
+  .badge.blue { background: rgba(0, 122, 255, 0.11); color: var(--ios-blue); }
+
+  .balance-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+  .balance-num { font-size: 28px; font-weight: 800; letter-spacing: -1px; font-variant-numeric: tabular-nums; line-height: 1.05; }
+  .balance-unit { font-size: 12px; color: var(--text-3); font-weight: 600; margin-left: 4px; }
+  .rate-val { font-size: 12.5px; font-weight: 700; font-family: var(--font-mono); }
+  .meta-line { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--text-2); }
+
+  .sess-pills { display: flex; flex-wrap: wrap; gap: 6px; min-height: 26px; align-items: center; }
+  .sess-chip-group {
+    display: inline-flex; align-items: center; gap: 2px;
+    background: rgba(0, 122, 255, 0.09); border: 1px solid rgba(0, 122, 255, 0.22);
+    border-radius: var(--radius-pill); padding: 2px 3px 2px 9px;
+  }
+  .sess-chip-group.selected { background: rgba(0, 122, 255, 0.16); border-color: var(--ios-blue); }
+  .sess-chip-lbl {
+    font-size: 11px; font-weight: 700; color: var(--ios-blue); cursor: pointer; padding-right: 4px;
+  }
+  .sess-chip-stop {
+    border: none; background: rgba(225, 29, 72, 0.12); color: var(--ios-red);
+    font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 99px; cursor: pointer;
+    font-family: inherit;
+  }
+  .sess-chip-stop:hover { background: var(--ios-red); color: #FFFFFF; }
+  .empty-hint { font-size: 11.5px; color: var(--text-3); }
+
+  .ctrl-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .glass-select, .glass-input {
+    width: 100%; background: rgba(255, 255, 255, 0.90);
+    border: 1px solid rgba(15, 23, 42, 0.11); color: var(--text-1);
+    font-family: inherit; font-size: 12px; padding: 6.5px 11px;
+    border-radius: 12px; outline: none; transition: border-color 0.2s ease, box-shadow 0.2s ease;
+    user-select: text;
+  }
+  .glass-select { flex: 1; min-width: 140px; }
+  .glass-select:focus, .glass-input:focus { border-color: var(--ios-blue); box-shadow: 0 0 0 3px rgba(0, 122, 255, 0.14); }
+
+  .row-gpu { display: grid; grid-template-columns: 1.08fr 1fr; gap: 12px; flex-shrink: 0; }
+  .gpu-card { padding: 15px 18px; display: flex; flex-direction: column; gap: 12px; }
+  .rings-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+  .ring-box {
+    display: flex; flex-direction: column; align-items: center; gap: 5px;
+    padding: 10px 6px; border-radius: 16px;
+    background: var(--glass-sub); border: 1px solid rgba(255, 255, 255, 0.9);
+  }
+  .ring-wrap { position: relative; width: 84px; height: 84px; }
+  .ring-svg { width: 84px; height: 84px; transform: rotate(-90deg); }
+  .ring-track { fill: none; stroke: rgba(15, 23, 42, 0.08); stroke-width: 7.5; }
+  .ring-fill { fill: none; stroke-width: 7.5; stroke-linecap: round; transition: stroke-dashoffset 0.55s cubic-bezier(0.22, 1, 0.36, 1); }
+  .ring-center {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; text-align: center;
+  }
+  .ring-val { font-size: 16px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1.1; }
+  .ring-sub { font-size: 9.5px; color: var(--text-3); margin-top: 2px; font-family: var(--font-mono); }
+  .ring-name { font-size: 11.5px; font-weight: 600; color: var(--text-2); }
+
+  .host-bars { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .bar-box {
+    background: var(--glass-sub); border: 1px solid rgba(255, 255, 255, 0.85);
+    border-radius: 13px; padding: 9px 11px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .bar-head { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--text-2); }
+  .bar-head strong { color: var(--text-1); font-family: var(--font-mono); font-weight: 700; }
+  .bar-track { height: 6px; border-radius: 99px; background: rgba(15, 23, 42, 0.08); overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 99px; width: 0%; transition: width 0.5s ease; }
+
+  .specs-strip { display: flex; flex-wrap: wrap; gap: 6px; }
+  .spec-pill {
+    font-size: 11px; color: var(--text-2); background: var(--glass-sub);
+    border: 1px solid var(--divider); border-radius: 10px; padding: 4px 9px; font-family: var(--font-mono);
+  }
+  .spec-pill b { color: var(--text-1); }
+
+  .charts-card { padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
+  .chart-panel {
+    flex: 1; background: var(--glass-sub); border: 1px solid rgba(255, 255, 255, 0.9);
+    border-radius: 16px; padding: 10px 12px 8px; display: flex; flex-direction: column; gap: 6px; min-height: 112px;
+  }
+  .chart-top { display: flex; align-items: center; justify-content: space-between; }
+  .chart-title { font-size: 12px; font-weight: 700; color: var(--text-1); }
+  .chart-legend { display: flex; gap: 12px; font-size: 11px; font-family: var(--font-mono); color: var(--text-2); }
+  .chart-canvas { width: 100%; height: 86px; display: block; }
+
+  .row-bottom { display: grid; grid-template-columns: 1.04fr 1fr; gap: 12px; flex: 1; min-height: 210px; }
+  .panel-card { padding: 14px 16px; display: flex; flex-direction: column; gap: 9px; min-height: 0; }
+  .table-wrap {
+    flex: 1; min-height: 0; overflow: auto;
+    border-radius: 14px; background: rgba(255, 255, 255, 0.65); border: 1px solid var(--divider);
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+  thead th {
+    position: sticky; top: 0; z-index: 2;
+    background: rgba(248, 250, 252, 0.96); color: var(--text-2);
+    font-weight: 700; text-align: left; padding: 8px 10px;
+    border-bottom: 1px solid var(--divider); white-space: nowrap;
+  }
+  tbody td {
+    padding: 7.5px 10px; border-bottom: 1px solid rgba(15, 23, 42, 0.045);
+    font-family: var(--font-mono); color: var(--text-1); white-space: nowrap;
+  }
+  tbody tr:hover { background: rgba(0, 122, 255, 0.045); }
+  .td-cmd { max-width: 280px; overflow: hidden; text-overflow: ellipsis; color: var(--text-2); }
+  .vram-tag {
+    display: inline-block; padding: 2px 7px; border-radius: 8px;
+    background: rgba(88, 86, 214, 0.11); color: var(--ios-indigo); font-weight: 700;
+  }
+
+  .artifacts-bar {
+    font-size: 11px; color: var(--text-2); font-family: var(--font-mono);
+    background: var(--glass-sub); border: 1px solid var(--divider);
+    border-radius: 10px; padding: 5.5px 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .log-box {
+    flex: 1; min-height: 0; overflow: auto;
+    background: rgba(248, 250, 252, 0.88); border: 1px solid var(--divider);
+    border-radius: 14px; padding: 10px 12px;
+    font-family: var(--font-mono); font-size: 11px; line-height: 1.52;
+    color: #1E293B; white-space: pre-wrap; word-break: break-all; user-select: text;
+  }
+
+  /* Multi-GPU Auto-Requester View */
+  .req-grid { display: grid; grid-template-columns: 1fr 1.08fr; gap: 12px; flex: 1; min-height: 0; }
+  .req-card { padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; min-height: 0; overflow-y: auto; }
+  .field-block { display: flex; flex-direction: column; gap: 6px; }
+  .field-label { font-size: 12px; font-weight: 700; color: var(--text-2); display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  .field-hint { font-size: 11px; font-weight: 500; color: var(--text-3); }
+
+  .choice-grid { display: grid; gap: 7px; }
+  .choice-grid.cols-acc { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+  .choice-grid.cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .choice-grid.cols-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+
+  .choice-tile {
+    border: 1.5px solid rgba(15, 23, 42, 0.09);
+    background: rgba(255, 255, 255, 0.86);
+    border-radius: 14px; padding: 9px 11px;
+    cursor: pointer; text-align: left; font-family: inherit;
+    transition: all 0.18s ease; display: flex; flex-direction: column; gap: 2px;
+  }
+  .choice-tile:hover { background: #FFFFFF; border-color: rgba(0, 122, 255, 0.35); }
+  .choice-tile.active {
+    background: rgba(0, 122, 255, 0.08);
+    border-color: var(--ios-blue);
+    box-shadow: 0 0 0 3px rgba(0, 122, 255, 0.12);
+  }
+  .choice-tile .ct-main { font-size: 12.5px; font-weight: 800; color: var(--text-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .choice-tile.active .ct-main { color: var(--ios-blue); }
+  .choice-tile .ct-sub { font-size: 10.5px; color: var(--text-3); font-family: var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .choice-tile.tpu-tile { border-style: dashed; }
+  .choice-tile.tpu-tile.active { border-style: solid; background: rgba(88, 86, 214, 0.08); border-color: var(--ios-indigo); box-shadow: 0 0 0 3px rgba(88, 86, 214, 0.12); }
+  .choice-tile.tpu-tile.active .ct-main { color: var(--ios-indigo); }
+  .high-mem-box {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    margin-top: 2px; padding: 8px 11px; border-radius: 13px;
+    background: var(--glass-sub); border: 1px solid var(--divider);
+  }
+  .high-mem-box.disabled { opacity: 0.62; }
+
+  .interval-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .interval-custom { width: 86px; flex: none; text-align: center; font-family: var(--font-mono); font-weight: 700; }
+
+  .alert-panel-box {
+    background: var(--glass-sub); border: 1px solid var(--divider);
+    border-radius: 15px; padding: 11px 13px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .switch-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .toggle-pill { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--text-1); cursor: pointer; }
+  .toggle-pill input { width: 15px; height: 15px; accent-color: var(--ios-blue); cursor: pointer; }
+
+  .btn-lg { padding: 9.5px 18px; font-size: 12.5px; border-radius: 14px; }
+
+  .task-list { display: flex; flex-direction: column; gap: 8px; max-height: 245px; overflow-y: auto; }
+  .task-row {
+    background: rgba(255, 255, 255, 0.88); border: 1px solid var(--divider);
+    border-radius: 14px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .task-row-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .task-title { display: flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 700; }
+  .task-cd { font-family: var(--font-mono); font-size: 12px; font-weight: 800; color: var(--ios-blue); }
+  .task-sub { font-size: 11.5px; color: var(--text-2); display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .task-btns { display: flex; gap: 5px; align-items: center; }
+
+  .active-gpu-box {
+    background: rgba(255, 255, 255, 0.78); border: 1px solid var(--divider);
+    border-radius: 15px; padding: 10px 12px; display: flex; flex-direction: column; gap: 7px;
+  }
+  .active-gpu-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    background: var(--glass-sub); border: 1px solid rgba(15, 23, 42, 0.05);
+    border-radius: 11px; padding: 7px 10px; font-size: 12px;
+  }
+
+  .feed-list {
+    flex: 1; min-height: 110px; overflow-y: auto;
+    background: rgba(255, 255, 255, 0.72); border: 1px solid var(--divider);
+    border-radius: 14px; padding: 8px 10px; display: flex; flex-direction: column; gap: 5px;
+  }
+  .feed-item {
+    display: flex; align-items: flex-start; gap: 7px;
+    font-size: 11.5px; line-height: 1.42; padding: 5.5px 8px;
+    border-radius: 10px; background: rgba(248, 250, 252, 0.9);
+    border: 1px solid rgba(15, 23, 42, 0.045); user-select: text;
+  }
+  .feed-time { font-family: var(--font-mono); color: var(--text-3); flex-shrink: 0; font-size: 11px; }
+  .feed-tag { font-size: 10.5px; font-weight: 700; padding: 1px 7px; border-radius: 99px; flex-shrink: 0; }
+  .feed-tag.ok, .feed-tag.acquired { background: rgba(22, 163, 74, 0.12); color: var(--ios-green); }
+  .feed-tag.warn, .feed-tag.released { background: rgba(217, 119, 6, 0.13); color: var(--ios-amber); }
+  .feed-tag.err { background: rgba(225, 29, 72, 0.11); color: var(--ios-red); }
+  .feed-tag.info { background: rgba(0, 122, 255, 0.11); color: var(--ios-blue); }
+
+  /* Ledger History View */
+  .ledger-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; flex-shrink: 0; }
+  .lkpi { padding: 14px 16px; display: flex; flex-direction: column; gap: 5px; }
+  .lkpi-label { font-size: 11.5px; font-weight: 600; color: var(--text-2); }
+  .lkpi-val { font-size: 26px; font-weight: 800; letter-spacing: -0.8px; font-variant-numeric: tabular-nums; }
+  .lkpi-sub { font-size: 11px; color: var(--text-3); font-family: var(--font-mono); }
+  .hw-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+  .hw-chip {
+    font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 99px;
+    background: var(--glass-sub); border: 1px solid var(--divider); color: var(--text-1); font-family: var(--font-mono);
+  }
+  .ledger-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+
+  .toast-bar {
+    position: fixed; right: 22px; bottom: 22px; z-index: 40;
+    background: rgba(15, 23, 42, 0.92); color: #FFFFFF;
+    padding: 11px 16px; border-radius: 14px; font-size: 12.5px; font-weight: 600;
+    box-shadow: 0 12px 30px rgba(15, 23, 42, 0.22); max-width: 440px;
+    opacity: 0; transform: translateY(10px); pointer-events: none; transition: all 0.25s ease;
+  }
+  .toast-bar.show { opacity: 1; transform: translateY(0); }
+
+  .modal-backdrop {
+    position: fixed; inset: 0; z-index: 50;
+    background: rgba(15, 23, 42, 0.26); backdrop-filter: blur(8px);
+    display: none; align-items: center; justify-content: center;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal-card {
+    width: 680px; max-width: 94vw; max-height: 88vh; overflow-y: auto;
+    padding: 20px 22px; background: var(--glass-surface-strong); border-radius: 24px;
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .modal-card.modal-fixed-head { overflow: hidden; }
+  .modal-head-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    flex-shrink: 0; padding-bottom: 10px; border-bottom: 1px solid var(--divider);
+  }
+  .modal-scroll-body {
+    flex: 1; min-height: 0; overflow-y: auto;
+    display: flex; flex-direction: column; gap: 12px; padding-right: 4px;
+  }
+  .modal-title { font-size: 16px; font-weight: 800; }
+  .form-group { display: flex; flex-direction: column; gap: 5px; }
+  .form-group label { font-size: 11.5px; color: var(--text-2); font-weight: 600; }
+  .form-row { display: flex; gap: 7px; align-items: center; }
+  .acc-edit-card {
+    background: var(--glass-sub); border: 1px solid var(--divider);
+    border-radius: 16px; padding: 12px 13px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .acc-edit-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+  .confirm-text { font-size: 13px; color: var(--text-2); line-height: 1.65; white-space: pre-line; }
+
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: rgba(15, 23, 42, 0.16); border-radius: 99px; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(15, 23, 42, 0.28); }
+
+  @media (max-width: 1120px) {
+    .accounts-band { flex-direction: column; }
+    .global-summary-wrap { flex: 1 1 auto; }
+    .row-gpu, .row-bottom, .req-grid { grid-template-columns: 1fr; }
+    .view-pane { flex: 1 0 auto; }
+    .row-bottom { min-height: 440px; }
+    .panel-card { min-height: 220px; }
+    .ledger-kpis { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+  }
+  @media (max-width: 820px) {
+    .app-shell { padding: 10px 12px 14px; }
+    .rings-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .host-bars { grid-template-columns: 1fr; }
+    .choice-grid.cols-5 { grid-template-columns: repeat(auto-fit, minmax(92px, 1fr)); }
+    .choice-grid.cols-2 { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+  <div class="aurora-bg">
+    <div class="orb orb-1"></div>
+    <div class="orb orb-2"></div>
+    <div class="orb orb-3"></div>
+  </div>
+
+  <div class="app-shell">
+    <header class="glass topbar">
+      <div class="topbar-main">
+        <div class="brand-left">
+          <span id="statusOrb" class="status-orb busy"></span>
+          <span class="brand-title">Colab Pro 算力监控看板</span>
+          <div class="segmented" id="viewNav">
+            <button class="seg-btn active" data-view="live">实时监控</button>
+            <button class="seg-btn" data-view="request" id="tabReqBtn">显卡申请</button>
+            <button class="seg-btn" data-view="history" id="tabHistoryBtn">历史账单 (0)</button>
+          </div>
+        </div>
+        <div class="controls-right">
+          <button id="btnQuickVoice" class="pill-btn voice-on" title="点击切换语音播报开关">🔊 语音开</button>
+          <div class="segmented" id="intervalSeg">
+            <button class="seg-btn" data-sec="10">10s</button>
+            <button class="seg-btn active" data-sec="20">20s</button>
+            <button class="seg-btn" data-sec="30">30s</button>
+            <button class="seg-btn" data-sec="60">60s</button>
+          </div>
+          <button id="btnPause" class="pill-btn">暂停</button>
+          <button id="btnRefresh" class="pill-btn primary">↻ 刷新</button>
+          <button id="btnBrowser" class="pill-btn" title="在默认浏览器中打开本网页">🌐 网页</button>
+          <button id="btnSettings" class="pill-btn">⚙ 账号/设置</button>
+        </div>
+      </div>
+      <div class="topbar-sub">
+        <div class="topbar-status-left">
+          <span id="statusChip" class="status-chip">正在连接本机服务...</span>
+          <span id="reqLivePill" class="req-live-pill" title="点击切换到显卡申请面板">
+            <span class="pulse-dot"></span>
+            <span id="reqLivePillText">正在抢卡...</span>
+          </span>
+        </div>
+        <span id="updatedLabel" class="ts-label">更新 --:--:--</span>
+      </div>
+    </header>
+
+    <!-- VIEW 1: LIVE MONITOR -->
+    <div id="viewLive" class="view-pane">
+      <section class="accounts-band">
+        <div class="accounts-scroll-shell">
+          <div class="accounts-scroll-head">
+            <span id="accountsScrollHint">账号额度一览（支持底部拖动条或滚轮左右滑动查看多账号）</span>
+            <div style="display:flex;gap:5px">
+              <button type="button" class="pill-btn xs" onclick="scrollAccountsTrack(-300)" title="向左查看">◀</button>
+              <button type="button" class="pill-btn xs" onclick="scrollAccountsTrack(300)" title="向右查看">▶</button>
+            </div>
+          </div>
+          <div class="accounts-track" id="accountsTrack"></div>
+        </div>
+        <div class="global-summary-wrap" id="globalSummaryWrap"></div>
+      </section>
+
+      <section class="row-gpu" id="gpuTelemetrySection">
+        <article class="glass gpu-card">
+          <div class="card-head">
+            <span id="gpuName" class="card-title">GPU 硬件实时遥测</span>
+            <span id="gpuDriver" class="badge">闲置</span>
+          </div>
+          <div class="gpu-switch-strip">
+            <span class="empty-hint" style="white-space:nowrap">切换监控显卡：</span>
+            <select id="gpuTelemetrySelect" class="glass-select" style="padding:4.5px 10px" onchange="jumpToGpuMonitor(this.value)">
+              <option value="">无活跃会话</option>
+            </select>
+          </div>
+
+          <div class="rings-grid">
+            <div class="ring-box">
+              <div class="ring-wrap">
+                <svg class="ring-svg" viewBox="0 0 88 88">
+                  <circle class="ring-track" cx="44" cy="44" r="35"/>
+                  <circle id="ringGpu" class="ring-fill" cx="44" cy="44" r="35" stroke="#007AFF" stroke-dasharray="219.91" stroke-dashoffset="219.91"/>
+                </svg>
+                <div class="ring-center">
+                  <div id="valGpu" class="ring-val">--</div>
+                  <div id="subGpu" class="ring-sub">带宽 --</div>
+                </div>
+              </div>
+              <div class="ring-name">GPU 核心</div>
+            </div>
+
+            <div class="ring-box">
+              <div class="ring-wrap">
+                <svg class="ring-svg" viewBox="0 0 88 88">
+                  <circle class="ring-track" cx="44" cy="44" r="35"/>
+                  <circle id="ringVram" class="ring-fill" cx="44" cy="44" r="35" stroke="#5856D6" stroke-dasharray="219.91" stroke-dashoffset="219.91"/>
+                </svg>
+                <div class="ring-center">
+                  <div id="valVram" class="ring-val">--</div>
+                  <div id="subVram" class="ring-sub">-- GB</div>
+                </div>
+              </div>
+              <div class="ring-name">显存占用</div>
+            </div>
+
+            <div class="ring-box">
+              <div class="ring-wrap">
+                <svg class="ring-svg" viewBox="0 0 88 88">
+                  <circle class="ring-track" cx="44" cy="44" r="35"/>
+                  <circle id="ringPower" class="ring-fill" cx="44" cy="44" r="35" stroke="#D97706" stroke-dasharray="219.91" stroke-dashoffset="219.91"/>
+                </svg>
+                <div class="ring-center">
+                  <div id="valPower" class="ring-val">--</div>
+                  <div id="subPower" class="ring-sub">上限 --W</div>
+                </div>
+              </div>
+              <div class="ring-name">实时功耗</div>
+            </div>
+
+            <div class="ring-box">
+              <div class="ring-wrap">
+                <svg class="ring-svg" viewBox="0 0 88 88">
+                  <circle class="ring-track" cx="44" cy="44" r="35"/>
+                  <circle id="ringTemp" class="ring-fill" cx="44" cy="44" r="35" stroke="#E11D48" stroke-dasharray="219.91" stroke-dashoffset="219.91"/>
+                </svg>
+                <div class="ring-center">
+                  <div id="valTemp" class="ring-val">--</div>
+                  <div id="subTemp" class="ring-sub">档位 --</div>
+                </div>
+              </div>
+              <div class="ring-name">核心温度</div>
+            </div>
+          </div>
+
+          <div class="host-bars">
+            <div class="bar-box">
+              <div class="bar-head"><span>主机 CPU / 核数</span><strong id="hostCpuTxt">--</strong></div>
+              <div class="bar-track"><div id="barCpu" class="bar-fill" style="background:#007AFF"></div></div>
+            </div>
+            <div class="bar-box">
+              <div class="bar-head"><span>磁盘 (/content)</span><strong id="hostDiskTxt">--</strong></div>
+              <div class="bar-track"><div id="barDisk" class="bar-fill" style="background:#0891B2"></div></div>
+            </div>
+          </div>
+
+          <div class="specs-strip">
+            <span class="spec-pill">频率 <b id="spClocks">--</b></span>
+            <span class="spec-pill">内存 <b id="spRam">--</b></span>
+            <span class="spec-pill">负载 <b id="spLoad">--</b></span>
+            <span class="spec-pill">VM 运行 <b id="spUptime">--</b></span>
+          </div>
+        </article>
+
+        <article class="glass charts-card">
+          <div class="chart-panel">
+            <div class="chart-top">
+              <span class="chart-title">GPU 核心 & 显存占用趋势</span>
+              <div class="chart-legend">
+                <span style="color:var(--ios-blue)">● 核心 <b id="legGpu">--%</b></span>
+                <span style="color:var(--ios-indigo)">● 显存 <b id="legVram">--%</b></span>
+              </div>
+            </div>
+            <canvas id="canvasUtil" class="chart-canvas"></canvas>
+          </div>
+
+          <div class="chart-panel">
+            <div class="chart-top">
+              <span class="chart-title">GPU 功耗 (W) & 温度 (°C) 趋势</span>
+              <div class="chart-legend">
+                <span style="color:var(--ios-amber)">● 功耗 <b id="legPower">--W</b></span>
+                <span style="color:var(--ios-red)">● 温度 <b id="legTemp">--°C</b></span>
+              </div>
+            </div>
+            <canvas id="canvasPower" class="chart-canvas"></canvas>
+          </div>
+        </article>
+      </section>
+
+      <section class="row-bottom">
+        <article class="glass panel-card">
+          <div class="card-head">
+            <span class="card-title">远端 GPU 与训练作业进程</span>
+            <span id="procCountBadge" class="badge">0 个进程</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>PID</th>
+                  <th>显存 (MiB)</th>
+                  <th>CPU%</th>
+                  <th>MEM%</th>
+                  <th>已运行</th>
+                  <th>作业命令</th>
+                </tr>
+              </thead>
+              <tbody id="procBody">
+                <tr><td colspan="6" style="text-align:center;color:var(--text-3);padding:24px">当前无活跃 GPU 会话</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+
+        <article class="glass panel-card">
+          <div class="card-head">
+            <span class="card-title">实时日志与产物追踪</span>
+            <select id="logSelect" class="glass-select" style="width:210px;padding:4px 10px;flex:none">
+              <option value="auto">auto (自动最新日志)</option>
+            </select>
+          </div>
+          <div id="artifactsBar" class="artifacts-bar">当前无活跃 GPU 会话</div>
+          <pre id="logBox" class="log-box">启动任意 Colab GPU 会话后将自动追踪远端日志与产物</pre>
+        </article>
+      </section>
+    </div>
+
+    <!-- VIEW 2: TABBED MULTI-GPU AUTO-REQUESTER (PINNED HOME + TASK TABS + NEW TAB) -->
+    <div id="viewRequest" class="view-pane hidden">
+      <div class="glass req-tabbar">
+        <div class="req-tabs-scroll" id="reqTabBar">
+          <div class="req-tab active" onclick="selectReqTab('home')">🏠 首页</div>
+          <button type="button" class="req-tab-new" onclick="selectReqTab('new')">＋ 新建任务</button>
+        </div>
+        <div style="display:flex;gap:6px;flex-shrink:0">
+          <button type="button" id="btnReqStopAll" class="pill-btn danger xs" disabled>⏹ 全部停止</button>
+          <button type="button" class="pill-btn xs" onclick="openSettingsModal()">＋ 管理账号 (最多5个)</button>
+        </div>
+      </div>
+
+      <!-- TAB A: PINNED HOME (Global overview + GPU release + All logs) -->
+      <section class="req-grid" id="reqHomePane">
+        <article class="glass req-card">
+          <div class="card-head">
+            <span class="card-title" style="font-size:14.5px">当前在线显卡 · 手动释放与监控跳转</span>
+            <button type="button" id="btnReleaseAllTop" class="pill-btn danger xs" disabled>⏹ 释放全部显卡</button>
+          </div>
+          <div id="activeGpuReleaseList" class="active-gpu-box">
+            <span class="empty-hint">当前所有账号均无运行中的 GPU 会话</span>
+          </div>
+
+          <div class="card-head">
+            <span class="card-title" style="font-size:14.5px">并发抢卡任务总览</span>
+            <div style="display:flex;gap:6px;align-items:center">
+              <span id="reqHomeQueueBadge" class="badge">0 个运行中</span>
+              <button type="button" class="pill-btn primary xs" onclick="selectReqTab('new')">＋ 新建任务</button>
+            </div>
+          </div>
+          <div id="reqHomeTaskList" class="task-list">
+            <div class="empty-hint" style="padding:12px;text-align:center">暂无抢卡任务，点击上方「＋ 新建任务」即可申请一张或多张显卡</div>
+          </div>
+        </article>
+
+        <article class="glass req-card">
+          <div class="alert-panel-box">
+            <div class="switch-row">
+              <label class="toggle-pill"><input id="chkNotify" type="checkbox" checked /> 桌面通知</label>
+              <label class="toggle-pill"><input id="chkVoice" type="checkbox" checked /> 中文语音播报（精简3遍，不读会话名）</label>
+            </div>
+            <div class="switch-row">
+              <span class="field-hint">抢到卡与释放卡均自动弹窗 + 语音连播 3 遍</span>
+              <div style="display:flex;gap:6px">
+                <button type="button" id="btnTestAcq" class="pill-btn xs">🔊 测试抢到卡</button>
+                <button type="button" id="btnTestRel" class="pill-btn xs">🔔 测试释放卡</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card-head">
+            <span class="card-title">全部任务与通知汇总日志</span>
+            <button type="button" id="btnReqClearLogs" class="pill-btn xs">清空日志</button>
+          </div>
+          <div id="reqLogFeed" class="feed-list">
+            <div class="empty-hint" style="padding:12px;text-align:center">暂无申请日志</div>
+          </div>
+        </article>
+      </section>
+
+      <!-- TAB B: WORK PANE (used for 'New Task' tab AND individual Task tabs: Left=Config, Right=Progress+Log) -->
+      <section class="req-grid hidden" id="reqTaskWorkPane">
+        <article class="glass req-card">
+          <div class="card-head">
+            <span id="reqFormHeading" class="card-title" style="font-size:15px">新建显卡申请任务</span>
+            <span id="reqFormBadge" class="badge blue">配置参数</span>
+          </div>
+
+          <div class="field-block">
+            <div class="field-label">
+              <span>1. 选择申请账号</span>
+              <span class="field-hint">支持在「⚙ 账号/设置」中增删至最多 5 个账号</span>
+            </div>
+            <div class="choice-grid cols-acc" id="reqAccChoices"></div>
+          </div>
+
+          <div class="field-block">
+            <div class="field-label">
+              <span>2. 选择目标算力（GPU / TPU）</span>
+              <span class="field-hint">含显存标注 · 点击切换 GPU 或 TPU</span>
+            </div>
+            <div id="reqGpuChoices" style="display:flex;flex-direction:column;gap:7px">
+              <div class="choice-grid cols-5">
+                <button type="button" class="choice-tile" data-gpu="H100">
+                  <span class="ct-main">H100</span>
+                  <span class="ct-sub">80G 显存</span>
+                </button>
+                <button type="button" class="choice-tile" data-gpu="G4">
+                  <span class="ct-main">PRO 6000</span>
+                  <span class="ct-sub">96G · G4</span>
+                </button>
+                <button type="button" class="choice-tile active" data-gpu="A100">
+                  <span class="ct-main">A100</span>
+                  <span class="ct-sub">40G · 可高内存</span>
+                </button>
+                <button type="button" class="choice-tile" data-gpu="L4">
+                  <span class="ct-main">L4</span>
+                  <span class="ct-sub">24G · 单规格</span>
+                </button>
+                <button type="button" class="choice-tile" data-gpu="T4">
+                  <span class="ct-main">T4</span>
+                  <span class="ct-sub">16G · 可高内存</span>
+                </button>
+              </div>
+              <div class="choice-grid cols-2">
+                <button type="button" class="choice-tile tpu-tile" data-gpu="V6E1">
+                  <span class="ct-main">TPU v6e (V6E1)</span>
+                  <span class="ct-sub">32G HBM · 新一代单核 TPU</span>
+                </button>
+                <button type="button" class="choice-tile tpu-tile" data-gpu="V5E1">
+                  <span class="ct-main">TPU v5e (V5E1)</span>
+                  <span class="ct-sub">16G HBM · 经济单核 TPU</span>
+                </button>
+              </div>
+            </div>
+            <div id="reqHighMemBox" class="high-mem-box">
+              <label class="toggle-pill"><input id="chkReqHighMem" type="checkbox" /> 高内存版（<code>--high-mem</code>）</label>
+              <span id="reqHighMemHint" class="field-hint">A100 / T4 支持高内存；H100 / PRO 6000 可尝试；L4 / TPU 仅单规格</span>
+            </div>
+          </div>
+
+          <div class="field-block">
+            <div class="field-label">
+              <span>3. 每隔多久申请一次</span>
+              <span class="field-hint">每个标签页任务独立倒计时并发重试</span>
+            </div>
+            <div class="interval-row">
+              <div class="segmented" id="reqIntervalSeg">
+                <button type="button" class="seg-btn" data-sec="30">30秒</button>
+                <button type="button" class="seg-btn" data-sec="60">1分钟</button>
+                <button type="button" class="seg-btn active" data-sec="120">2分钟</button>
+                <button type="button" class="seg-btn" data-sec="180">3分钟</button>
+                <button type="button" class="seg-btn" data-sec="300">5分钟</button>
+              </div>
+              <input id="inReqInterval" class="glass-input interval-custom" type="number" min="15" max="3600" value="120" />
+              <span class="field-hint">秒</span>
+            </div>
+          </div>
+
+          <div class="choice-grid cols-2">
+            <div class="field-block">
+              <div class="field-label"><span>4. 会话名称（多卡请区分名称）</span></div>
+              <input id="inReqSession" class="glass-input" type="text" value="colab_a100" placeholder="例如 job_acc2_a100" />
+            </div>
+            <div class="field-block">
+              <div class="field-label"><span>5. 申请模式</span></div>
+              <select id="selReqMode" class="glass-select">
+                <option value="loop" selected>持续循环，直到申请成功</option>
+                <option value="once">仅申请一次</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="ctrl-row" style="margin-top:4px">
+            <button type="button" id="btnReqAdd" class="pill-btn primary btn-lg">▶ 开始申请</button>
+            <button type="button" class="pill-btn btn-lg" onclick="selectReqTab('home')">🏠 回到首页</button>
+          </div>
+        </article>
+
+        <article class="glass req-card">
+          <div class="req-hero">
+            <div class="card-head">
+              <span id="tdTitle" class="card-title" style="font-size:15px">待启动的新任务</span>
+              <span id="tdPhaseBadge" class="badge">未启动</span>
+            </div>
+            <div id="tdCountdown" class="req-countdown idle">未启动</div>
+            <div id="tdLastResult" class="empty-hint" style="font-size:12.5px;color:var(--text-2)">请在左侧选好账号、显卡型号和间隔后，点击「▶ 开始申请」。</div>
+            <div class="specs-strip">
+              <span class="spec-pill">会话 <b id="tdSession">--</b></span>
+              <span class="spec-pill">轮次 <b id="tdAttempts">0 次</b></span>
+              <span class="spec-pill">间隔 <b id="tdInterval">--</b></span>
+              <span class="spec-pill">最近尝试 <b id="tdLastAt">--</b></span>
+            </div>
+            <div class="ctrl-row" style="margin-top:4px">
+              <button type="button" id="tdBtnRetry" class="pill-btn primary" disabled>⚡ 立即试一次</button>
+              <button type="button" id="tdBtnStop" class="pill-btn danger" disabled>⏹ 停止任务</button>
+              <button type="button" id="tdBtnClose" class="pill-btn" disabled>✕ 关闭标签</button>
+              <button type="button" class="pill-btn" onclick="selectReqTab('new')">＋ 再新建任务</button>
+            </div>
+          </div>
+          <div class="card-head">
+            <span class="card-title">当前标签页申请日志</span>
+          </div>
+          <div id="tdLogFeed" class="feed-list">
+            <div class="empty-hint" style="padding:14px;text-align:center">启动后将在此实时显示本任务的每轮申请记录</div>
+          </div>
+        </article>
+      </section>
+    </div>
+
+    <!-- VIEW 3: LEDGER HISTORY -->
+    <div id="viewHistory" class="view-pane hidden">
+      <section class="ledger-kpis">
+        <article class="glass lkpi">
+          <span class="lkpi-label">累计消耗积分</span>
+          <span id="hTotCredits" class="lkpi-val">0.00 CU</span>
+          <span id="hAccSplit" class="lkpi-sub">--</span>
+        </article>
+        <article class="glass lkpi">
+          <span class="lkpi-label">累计使用显卡时长</span>
+          <span id="hTotDuration" class="lkpi-val">0m</span>
+          <span id="hAccDur" class="lkpi-sub">--</span>
+        </article>
+        <article class="glass lkpi">
+          <span class="lkpi-label">历史会话总计</span>
+          <span id="hTotSessions" class="lkpi-val">0 次</span>
+          <span class="lkpi-sub">自动持久化保存于本机</span>
+        </article>
+        <article class="glass lkpi">
+          <span class="lkpi-label">按显卡型号消耗分布</span>
+          <div id="hHwChips" class="hw-chips"><span class="empty-hint">暂无历史记录</span></div>
+        </article>
+      </section>
+
+      <article class="glass panel-card" style="flex:1;min-height:0">
+        <div class="ledger-toolbar">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <span class="card-title">GPU 使用历史与积分消费明细</span>
+            <div class="segmented" id="histAccFilter"></div>
+          </div>
+          <div style="display:flex;gap:8px">
+            <button id="btnExportCsv" class="pill-btn primary">⬇ 导出 CSV 账单</button>
+            <button id="btnClearEnded" class="pill-btn danger">清理已结束记录</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>状态</th>
+                <th>账号</th>
+                <th>会话名</th>
+                <th>显卡型号</th>
+                <th>开始时间</th>
+                <th>结束时间</th>
+                <th>使用时长</th>
+                <th>计费速率</th>
+                <th>消耗积分 (CU)</th>
+                <th>余额变化</th>
+                <th>峰值显存 / 功耗</th>
+              </tr>
+            </thead>
+            <tbody id="historyBody">
+              <tr><td colspan="11" style="text-align:center;color:var(--text-3);padding:26px">暂无历史使用记录</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+    </div>
+  </div>
+
+  <div id="toastBar" class="toast-bar"></div>
+
+  <!-- SETTINGS & MULTI-ACCOUNT MODAL (UP TO 5 ACCOUNTS) -->
+  <div id="settingsModal" class="modal-backdrop">
+    <div class="glass modal-card modal-fixed-head">
+      <div class="modal-head-bar">
+        <div class="modal-title">账号管理（最多 5 个）与全局设置</div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <button type="button" class="pill-btn primary" style="padding:7.5px 15px;font-size:12.5px" onclick="saveSettingsModal()">💾 保存配置并刷新</button>
+          <button id="btnAddAccount" type="button" class="pill-btn" style="padding:7.5px 14px;font-size:12.5px">＋ 新增账号</button>
+          <button type="button" class="pill-btn" style="padding:7.5px 14px;font-size:12.5px" onclick="closeModal('settingsModal')">取消</button>
+        </div>
+      </div>
+
+      <div class="modal-scroll-body">
+        <div class="choice-grid cols-2">
+          <div class="form-group">
+            <label>Colab CLI 路径 (colab.exe)</label>
+            <div class="form-row">
+              <input id="inColabExe" class="glass-input" type="text" />
+              <button type="button" class="pill-btn xs" onclick="browseInto('inColabExe')">浏览</button>
+            </div>
+          </div>
+          <div class="form-group">
+            <label>默认日志路径（auto 自动追踪最新 .log）</label>
+            <input id="inLogPath" class="glass-input" type="text" />
+          </div>
+        </div>
+
+        <div id="accountsEditorList" style="display:flex;flex-direction:column;gap:9px"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- UNIFIED SAFETY CONFIRMATION MODAL (supports optional typed confirmation) -->
+  <div id="confirmModal" class="modal-backdrop" style="z-index:60">
+    <div class="glass modal-card" style="width:460px">
+      <div id="confirmModalTitle" class="modal-title" style="color:var(--ios-red)">确认操作？</div>
+      <div id="confirmModalText" class="confirm-text"></div>
+      <div id="confirmGuardWrap" class="form-group hidden" style="margin-top:4px">
+        <label id="confirmGuardLabel" style="color:var(--ios-red);font-weight:700">请输入「确认删除」以解锁删除按钮</label>
+        <input id="confirmGuardInput" class="glass-input" type="text" autocomplete="off" placeholder="请输入：确认删除" />
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="pill-btn" onclick="closeConfirmModal()">取消</button>
+        <button type="button" id="btnConfirmAction" class="pill-btn danger">确认</button>
+      </div>
+    </div>
+  </div>
+
+<script>
+const CIRC = 2 * Math.PI * 35;
+const MAX_ACCOUNTS = 5;
+let latestState = null;
+let currentView = "live";
+let histFilterAcc = "all";
+let toastTimer = null;
+let pollingBusy = false;
+let reqFormInitialized = false;
+let lastSeenAlertId = 0;
+
+let formReqAcc = "acc1";
+let formReqGpu = "A100";
+let activeReqTab = "home"; // "home" | "new" | task_id
+let lastAccountsTrackSig = "";
+let pendingStopAction = null; // { mode: "single", key } | { mode: "all" }
+let editingAccounts = [];
+
+async function apiPost(path, payload) {
+  const res = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload || {}),
+  });
+  return res.json();
+}
+
+function showToast(msg, ms) {
+  const el = document.getElementById("toastBar");
+  el.textContent = msg;
+  el.classList.add("show");
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show"), ms || 3200);
+}
+
+function switchView(viewName) {
+  currentView = viewName;
+  document.querySelectorAll("#viewNav .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.view === currentView));
+  document.getElementById("viewLive").classList.toggle("hidden", currentView !== "live");
+  document.getElementById("viewRequest").classList.toggle("hidden", currentView !== "request");
+  document.getElementById("viewHistory").classList.toggle("hidden", currentView !== "history");
+  if (currentView === "live" && latestState) setTimeout(() => renderState(latestState), 30);
+}
+
+function fmtDuration(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m`;
+  if (m > 0) return `${m}m ${String(r).padStart(2, "0")}s`;
+  return `${r}s`;
+}
+
+function fmtMMSS(sec) {
+  const s = Math.max(0, Math.ceil(Number(sec) || 0));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function maskEmailInText(s) {
+  return String(s || "").replace(/([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})/g, (_, local, dom) => {
+    const shortDom = dom.replace(/\.(com|cn|net|org|edu)$/i, "");
+    const prefix = local.length > 3 ? local.slice(0, 3) : local.slice(0, 1);
+    return `${prefix}***@${shortDom}`;
+  });
+}
+
+const ACCEL_META = {
+  H100: { label: "H100", highMem: "optional", hint: "H100 可尝试高内存（若仅单规格，Colab 将自动忽略）" },
+  G4:   { label: "PRO 6000", highMem: "optional", hint: "PRO 6000 (96G) 可尝试高内存（若仅单规格，Colab 将自动忽略）" },
+  A100: { label: "A100", highMem: "yes", hint: "A100 支持高内存版（系统内存约 83GB → 167GB）" },
+  L4:   { label: "L4", highMem: "no", hint: "L4 仅提供单一内存规格，不支持 --high-mem（已禁用）" },
+  T4:   { label: "T4", highMem: "yes", hint: "T4 支持高内存版（系统内存约 12.7GB → 51GB）" },
+  V6E1: { label: "TPU v6e", highMem: "no", hint: "TPU v6e (32G HBM) 仅单一规格，不支持 --high-mem（已禁用）" },
+  V5E1: { label: "TPU v5e", highMem: "no", hint: "TPU v5e (16G HBM) 仅单一规格，不支持 --high-mem（已禁用）" },
+};
+
+function accelDisplay(code, highMem) {
+  const k = String(code || "").trim().toUpperCase();
+  const meta = ACCEL_META[k];
+  const base = meta ? meta.label : (String(code || "GPU").trim() || "GPU");
+  if (highMem && meta && meta.highMem !== "no") return `${base} 高内存`;
+  return base;
+}
+
+function setRing(id, ratio) {
+  const el = document.getElementById(id);
+  const clamped = Math.max(0, Math.min(1, Number.isFinite(ratio) ? ratio : 0));
+  el.style.strokeDashoffset = (CIRC * (1 - clamped)).toFixed(2);
+}
+
+function drawChart(canvasId, sA, sB, colA, colB, yMax, refLine) {
+  const canvas = document.getElementById(canvasId);
+  if (!canvas) return;
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  const w = Math.max(rect.width, 200);
+  const h = Math.max(rect.height, 80);
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const gridCol = "rgba(15, 23, 42, 0.07)";
+  const txtCol = "#94A3B8";
+  const padL = 34, padR = 10, padT = 8, padB = 10;
+  const pw = w - padL - padR, ph = h - padT - padB;
+
+  let maxVal = yMax;
+  if (maxVal === "auto") {
+    const all = [...sA, ...sB];
+    if (refLine) all.push(refLine);
+    maxVal = all.length ? Math.max(Math.max(...all) * 1.15, 60) : 120;
+  }
+
+  ctx.font = "10px Consolas, monospace";
+  ctx.textAlign = "right";
+  ctx.textBaseline = "middle";
+  for (let i = 0; i <= 4; i++) {
+    const frac = i / 4;
+    const y = padT + ph * (1 - frac);
+    ctx.strokeStyle = gridCol;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(w - padR, y);
+    ctx.stroke();
+    if (i === 0 || i === 2 || i === 4) {
+      ctx.fillStyle = txtCol;
+      ctx.fillText(Math.round(maxVal * frac), padL - 6, y);
+    }
+  }
+
+  if (refLine && maxVal > 0) {
+    const ry = padT + ph * (1 - Math.min(refLine / maxVal, 1));
+    ctx.save();
+    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = "rgba(217, 119, 6, 0.45)";
+    ctx.beginPath();
+    ctx.moveTo(padL, ry);
+    ctx.lineTo(w - padR, ry);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function plotSeries(arr, color, fillAlpha) {
+    if (!arr || !arr.length) return;
+    const n = arr.length;
+    const step = pw / Math.max(59, n - 1);
+    const startX = w - padR - step * (n - 1);
+    const pts = arr.map((v, i) => [
+      startX + i * step,
+      padT + ph * (1 - Math.max(0, Math.min(v / maxVal, 1)))
+    ]);
+
+    if (pts.length >= 2) {
+      const grad = ctx.createLinearGradient(0, padT, 0, padT + ph);
+      grad.addColorStop(0, color + fillAlpha);
+      grad.addColorStop(1, color + "00");
+      ctx.beginPath();
+      ctx.moveTo(pts[0][0], padT + ph);
+      pts.forEach(([x, y]) => ctx.lineTo(x, y));
+      ctx.lineTo(pts[pts.length - 1][0], padT + ph);
+      ctx.closePath();
+      ctx.fillStyle = grad;
+      ctx.fill();
+
+      ctx.beginPath();
+      pts.forEach(([x, y], i) => i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y));
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.lineJoin = "round";
+      ctx.stroke();
+    }
+    const [lx, ly] = pts[pts.length - 1];
+    ctx.beginPath();
+    ctx.arc(lx, ly, 3.2, 0, Math.PI * 2);
+    ctx.fillStyle = color;
+    ctx.fill();
+  }
+
+  if (!sA.length && !sB.length) {
+    ctx.fillStyle = txtCol;
+    ctx.textAlign = "center";
+    ctx.font = "12px 'Microsoft YaHei UI', sans-serif";
+    ctx.fillText("当前无活跃 GPU 采样", padL + pw / 2, padT + ph / 2);
+    return;
+  }
+
+  plotSeries(sA, colA, "26");
+  plotSeries(sB, colB, "1F");
+}
+
+let pendingConfirmHandler = null;
+let pendingConfirmRequiredText = "";
+
+function closeConfirmModal() {
+  pendingConfirmHandler = null;
+  pendingConfirmRequiredText = "";
+  const modal = document.getElementById("confirmModal");
+  if (modal) modal.classList.remove("open");
+}
+
+function openConfirmModal({ title, text, confirmText = "确认", requireText = "", onConfirm }) {
+  pendingConfirmHandler = onConfirm;
+  pendingConfirmRequiredText = String(requireText || "");
+  document.getElementById("confirmModalTitle").textContent = title || "确认操作？";
+  document.getElementById("confirmModalText").textContent = text || "";
+  const btn = document.getElementById("btnConfirmAction");
+  btn.textContent = confirmText || "确认";
+  const wrap = document.getElementById("confirmGuardWrap");
+  const lbl = document.getElementById("confirmGuardLabel");
+  const inp = document.getElementById("confirmGuardInput");
+  if (pendingConfirmRequiredText) {
+    wrap.classList.remove("hidden");
+    lbl.textContent = `此操作不可恢复，请手动输入「${pendingConfirmRequiredText}」以解锁按钮：`;
+    inp.value = "";
+    inp.placeholder = `请输入：${pendingConfirmRequiredText}`;
+    btn.disabled = true;
+  } else {
+    wrap.classList.add("hidden");
+    inp.value = "";
+    btn.disabled = false;
+  }
+  document.getElementById("confirmModal").classList.add("open");
+  if (pendingConfirmRequiredText) {
+    setTimeout(() => inp.focus(), 60);
+  }
+}
+
+function promptReleaseSession(key) {
+  if (!latestState) return;
+  const s = (latestState.all_sessions || []).find((x) => x.key === key);
+  if (!s) return;
+  const hwDisp = accelDisplay(s.hardware, /high/i.test(s.shape || ""));
+  openConfirmModal({
+    title: "确认手动释放这张算力会话？",
+    text: `即将释放：${s.account_short} · ${hwDisp} · ${s.name}\n节点：${s.endpoint}\n\n释放后将立即中断该实例上正在运行的任务并停止计费，/content 临时盘未下载的文件将被清空。`,
+    confirmText: "确认释放",
+    onConfirm: async () => {
+      document.getElementById("statusChip").textContent = "正在释放算力会话...";
+      const r = await apiPost("/api/stop_session", { key });
+      showToast(r.ok ? `已释放 ${r.label || hwDisp}` : `释放失败: ${r.message || ""}`);
+      pollNow();
+    },
+  });
+}
+
+function promptReleaseAllSessions() {
+  if (!latestState) return;
+  const all = latestState.all_sessions || [];
+  if (!all.length) return;
+  const lines = all.map((s) => `• ${s.account_short} · ${accelDisplay(s.hardware, /high/i.test(s.shape || ""))} · ${s.name} (${s.endpoint})`).join("\n");
+  openConfirmModal({
+    title: `确认释放全部 ${all.length} 个在线算力会话？`,
+    text: `即将同时释放以下全部在线会话：\n${lines}\n\n释放后所有实例上运行中的任务都会立即终止并停止计费。确认继续？`,
+    confirmText: `确认释放全部 (${all.length})`,
+    onConfirm: async () => {
+      document.getElementById("statusChip").textContent = "正在释放全部算力会话...";
+      const r = await apiPost("/api/stop_all_sessions");
+      showToast(`已释放 ${r.stopped || 0} 个算力会话` + (r.failed ? `（${r.failed} 个失败）` : ""));
+      pollNow();
+    },
+  });
+}
+
+function scrollAccountsTrack(delta) {
+  const el = document.getElementById("accountsTrack");
+  if (el) el.scrollBy({ left: delta, behavior: "smooth" });
+}
+
+function selectSessionKey(key) {
+  if (key) apiPost("/api/select_session", { key }).then(pollNow);
+}
+
+function jumpToGpuMonitor(key) {
+  if (!key) return;
+  switchView("live");
+  apiPost("/api/select_session", { key }).then(() => {
+    pollNow();
+    const sec = document.getElementById("gpuTelemetrySection");
+    if (sec) sec.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  });
+}
+
+function selectReqTab(tabId) {
+  activeReqTab = tabId || "home";
+  if (latestState) {
+    if (activeReqTab !== "home" && activeReqTab !== "new") {
+      const t = ((latestState.requester && latestState.requester.tasks) || []).find((x) => x.task_id === activeReqTab);
+      if (t) {
+        formReqAcc = t.account_id;
+        formReqGpu = t.gpu;
+        document.getElementById("inReqInterval").value = t.interval_sec;
+        document.getElementById("inReqSession").value = t.session_name;
+        document.getElementById("selReqMode").value = t.mode || "loop";
+      }
+    }
+    renderRequesterAndAlerts(latestState);
+  }
+}
+
+function renderAccountsGrid(st) {
+  const order = st.account_order || Object.keys(st.accounts || {});
+  const accs = st.accounts || {};
+  const selectedKey = st.selected_session_key || "";
+  const allSess = st.all_sessions || [];
+
+  let totBal = 0;
+  let totRate = 0;
+  let anyOk = false;
+  const accCards = [];
+
+  order.forEach((aid) => {
+    const snap = accs[aid];
+    if (!snap) return;
+    let badgeCls = "badge";
+    let badgeTxt = "查询中";
+    let balTxt = "--";
+    let rateTxt = "-- /hr";
+    let rateCol = "var(--text-3)";
+    let actTxt = snap.error || "正在查询...";
+    let etaTxt = "";
+    let sessHtml = "";
+
+    if (!snap.enabled) {
+      badgeTxt = "已停用";
+      actTxt = "在「⚙ 账号/设置」中可重新启用";
+    } else if (snap.ok) {
+      anyOk = true;
+      const b = Number(snap.balance || 0);
+      const r = Number(snap.usage_rate || 0);
+      totBal += b;
+      totRate += r;
+      badgeCls = r > 0 ? "badge burn" : "badge ok";
+      badgeTxt = r > 0 ? `运行中 · ${snap.updated_at}` : `在线 · ${snap.updated_at}`;
+      balTxt = b.toFixed(2);
+      rateTxt = `${r.toFixed(2)} /hr`;
+      rateCol = r > 0 ? "var(--ios-amber)" : "var(--ios-green)";
+      actTxt = `活跃会话: ${snap.active_assignments}`;
+      etaTxt = r > 0.001 ? `预计续航: 约 ${(b / r).toFixed(1)}h` : "预计续航: 闲置不扣费";
+      if (snap.sessions && snap.sessions.length) {
+        sessHtml = snap.sessions.map((s) => `
+          <span class="sess-chip-group ${s.key === selectedKey ? "selected" : ""}" style="padding:3px 10px">
+            <span class="sess-chip-lbl" style="padding-right:0" title="点击跳转到该算力实时监控 (${escapeHtml(s.endpoint)})" onclick="jumpToGpuMonitor('${escapeHtml(s.key)}')">${escapeHtml(s.name)} · ${escapeHtml(accelDisplay(s.hardware, /high/i.test(s.shape || "")))}</span>
+          </span>`).join("");
+      } else {
+        sessHtml = '<span class="empty-hint">服务端无运行中的会话</span>';
+      }
+    } else if (snap.error) {
+      badgeCls = "badge err";
+      badgeTxt = "异常";
+    }
+
+    accCards.push(`
+      <article class="glass acc-card">
+        <div class="card-head">
+          <span class="card-title">${escapeHtml(maskEmailInText(snap.title || aid))}</span>
+          <span class="${badgeCls}">${escapeHtml(badgeTxt)}</span>
+        </div>
+        <div class="balance-row">
+          <div><span class="balance-num">${balTxt}</span><span class="balance-unit">CU</span></div>
+          <span class="rate-val" style="color:${rateCol}">${rateTxt}</span>
+        </div>
+        <div class="meta-line">
+          <span>${escapeHtml(actTxt)}</span>
+          <span>${escapeHtml(etaTxt)}</span>
+        </div>
+        <div class="sess-pills">${sessHtml}</div>
+      </article>`);
+  });
+
+  // Preserve horizontal scroll position smoothly when re-rendering accounts track
+  const trackHtml = accCards.join("");
+  if (trackHtml !== lastAccountsTrackSig) {
+    lastAccountsTrackSig = trackHtml;
+    const trackEl = document.getElementById("accountsTrack");
+    if (trackEl) {
+      const prevScroll = trackEl.scrollLeft;
+      trackEl.innerHTML = trackHtml;
+      trackEl.scrollLeft = prevScroll;
+    }
+  }
+  const hintEl = document.getElementById("accountsScrollHint");
+  if (hintEl) {
+    hintEl.textContent = `已配置 ${order.length}/${MAX_ACCOUNTS} 个账号 · 可用下方拖动条或滚轮左右滑动查看全部额度（点击会话跳转对应显卡监控）`;
+  }
+
+  // Pinned Global Summary & Quick Release card
+  const activeSess = allSess.find((s) => s.key === selectedKey);
+  const selOpts = allSess.length
+    ? allSess.map((s) => `<option value="${escapeHtml(s.key)}" ${s.key === selectedKey ? "selected" : ""}>${escapeHtml(s.label)}</option>`).join("")
+    : '<option value="">无活跃会话</option>';
+  const metaTxt = activeSess
+    ? `当前监控: ${activeSess.label} (${activeSess.endpoint})`
+    : "所有账号当前均无运行中的 GPU 会话";
+
+  document.getElementById("globalSummaryWrap").innerHTML = `
+    <article class="glass acc-card">
+      <div class="card-head">
+        <span class="card-title">全局汇总与手动释放</span>
+        <span class="badge ${totRate > 0 ? "burn" : "ok"}">总计费 ${totRate.toFixed(2)}/hr</span>
+      </div>
+      <div class="balance-row">
+        <div><span class="balance-num">${anyOk ? totBal.toFixed(2) : "--"}</span><span class="balance-unit">总积分 CU</span></div>
+        <span class="rate-val" style="color:var(--ios-blue)">${allSess.length} 活跃</span>
+      </div>
+      <div class="ctrl-row">
+        <select class="glass-select" onchange="jumpToGpuMonitor(this.value)">${selOpts}</select>
+        <button type="button" class="pill-btn danger xs" ${allSess.length ? "" : "disabled"} onclick="promptReleaseSession('${escapeHtml(selectedKey)}')">释放当前</button>
+        <button type="button" class="pill-btn danger xs" ${allSess.length > 1 ? "" : "disabled"} onclick="promptReleaseAllSessions()">释放全部</button>
+      </div>
+      <div class="empty-hint">${escapeHtml(metaTxt)}</div>
+    </article>`;
+
+  // GPU Telemetry dropdown selector (no release button here, clean switching)
+  const gpuSel = document.getElementById("gpuTelemetrySelect");
+  if (gpuSel) {
+    gpuSel.innerHTML = allSess.length
+      ? allSess.map((s) => `<option value="${escapeHtml(s.key)}" ${s.key === selectedKey ? "selected" : ""}>${escapeHtml(s.account_short)} · ${escapeHtml(accelDisplay(s.hardware, /high/i.test(s.shape || "")))} · ${escapeHtml(s.name)}</option>`).join("")
+      : '<option value="">当前无在线算力</option>';
+  }
+}
+
+function syncReqChoiceUI() {
+  document.querySelectorAll("#reqAccChoices .choice-tile").forEach((b) => {
+    b.classList.toggle("active", b.dataset.acc === formReqAcc);
+  });
+  document.querySelectorAll("#reqGpuChoices .choice-tile").forEach((b) => {
+    b.classList.toggle("active", b.dataset.gpu === formReqGpu);
+  });
+  const secVal = Number(document.getElementById("inReqInterval").value || 120);
+  document.querySelectorAll("#reqIntervalSeg .seg-btn").forEach((b) => {
+    b.classList.toggle("active", Number(b.dataset.sec) === secVal);
+  });
+  const meta = ACCEL_META[String(formReqGpu || "A100").toUpperCase()] || { highMem: "no", hint: "" };
+  const hmChk = document.getElementById("chkReqHighMem");
+  const hmBox = document.getElementById("reqHighMemBox");
+  const hmHint = document.getElementById("reqHighMemHint");
+  if (hmChk && hmBox && hmHint) {
+    const dis = meta.highMem === "no";
+    hmChk.disabled = dis;
+    if (dis) hmChk.checked = false;
+    hmBox.classList.toggle("disabled", dis);
+    hmHint.textContent = meta.hint;
+  }
+}
+
+function renderRequesterAndAlerts(st) {
+  const s = st.settings || {};
+  const accList = (s.accounts || []).filter((a) => a.enabled !== false);
+  const accSnaps = st.accounts || {};
+  const req = st.requester || { active_count: 0, tasks: [], logs: [], now_ts: Date.now() / 1000 };
+  const alerts = st.alerts || [];
+  const allSess = st.all_sessions || [];
+
+  if (!reqFormInitialized && accList.length) {
+    reqFormInitialized = true;
+    const savedAcc = s.req_account;
+    formReqAcc = accList.some((a) => a.id === savedAcc) ? savedAcc : accList[0].id;
+    formReqGpu = s.req_gpu || "A100";
+    const hmChk = document.getElementById("chkReqHighMem");
+    if (hmChk) hmChk.checked = Boolean(s.req_high_mem);
+    document.getElementById("inReqInterval").value = s.req_interval_sec || 120;
+    document.getElementById("inReqSession").value = s.req_session_name || "colab_a100";
+    document.getElementById("selReqMode").value = s.req_mode || "loop";
+  }
+  if (accList.length && !accList.some((a) => a.id === formReqAcc)) {
+    formReqAcc = accList[0].id;
+  }
+
+  // Dynamic account selector tiles (1..5 accounts, masked email on cards)
+  const accChoicesEl = document.getElementById("reqAccChoices");
+  accChoicesEl.innerHTML = accList.map((a) => {
+    const sp = accSnaps[a.id];
+    const sub = sp && sp.ok
+      ? `余额 ${Number(sp.balance || 0).toFixed(2)} CU · ${sp.active_assignments} 活跃`
+      : (sp && sp.error ? "查询异常" : "查询中...");
+    return `
+      <button type="button" class="choice-tile ${a.id === formReqAcc ? "active" : ""}" data-acc="${escapeHtml(a.id)}" onclick="pickReqAcc('${escapeHtml(a.id)}')">
+        <span class="ct-main">${escapeHtml(maskEmailInText(a.name))}</span>
+        <span class="ct-sub">${escapeHtml(sub)}</span>
+      </button>`;
+  }).join("");
+  syncReqChoiceUI();
+
+  // Voice & Notify switches
+  const voiceOn = s.voice_enabled !== false;
+  const notifyOn = s.notify_enabled !== false;
+  document.getElementById("chkVoice").checked = voiceOn;
+  document.getElementById("chkNotify").checked = notifyOn;
+  const qv = document.getElementById("btnQuickVoice");
+  qv.textContent = voiceOn ? "🔊 语音开" : "🔇 静音";
+  qv.className = "pill-btn " + (voiceOn ? "voice-on" : "voice-off");
+
+  // Topbar live pill
+  const activeCount = req.active_count || 0;
+  const tasks = req.tasks || [];
+  const pill = document.getElementById("reqLivePill");
+  const pillTxt = document.getElementById("reqLivePillText");
+  const tabBtn = document.getElementById("tabReqBtn");
+  if (activeCount > 0) {
+    const activeSummary = tasks
+      .filter((t) => t.active)
+      .slice(0, 2)
+      .map((t) => {
+        const rem = t.next_attempt_ts > 0 ? fmtMMSS(t.next_attempt_ts - req.now_ts) : "请求中";
+        const gDisp = t.gpu_label || accelDisplay(t.gpu, t.high_mem);
+        return `${t.account_short}·${gDisp}(${rem})`;
+      })
+      .join(" / ");
+    pill.classList.add("show");
+    pillTxt.textContent = `抢卡中 (${activeCount}) · ${activeSummary}${activeCount > 2 ? " ..." : ""}`;
+    tabBtn.innerHTML = `<span class="pulse-dot"></span> 显卡申请 (${activeCount})`;
+  } else {
+    pill.classList.remove("show");
+    tabBtn.textContent = "显卡申请";
+  }
+
+  document.getElementById("btnReqStopAll").disabled = activeCount === 0;
+
+  // Browser-style Request Tabbar: Pinned Home + Task Tabs + New Task
+  if (activeReqTab !== "home" && activeReqTab !== "new" && !tasks.some((t) => t.task_id === activeReqTab)) {
+    activeReqTab = "home";
+  }
+  const tabBarEl = document.getElementById("reqTabBar");
+  const homeTabHtml = `<div class="req-tab ${activeReqTab === "home" ? "active" : ""}" onclick="selectReqTab('home')">🏠 首页</div>`;
+  const tabsHtml = tasks.map((t) => {
+    const dot = t.active
+      ? '<span class="pulse-dot"></span>'
+      : (t.phase === "acquired" ? '<span style="color:var(--ios-green)">✓</span>' : '<span style="color:var(--text-3)">•</span>');
+    const rem = t.active && t.phase === "waiting" && t.next_attempt_ts > 0
+      ? ` ${fmtMMSS(t.next_attempt_ts - req.now_ts)}`
+      : (t.phase === "requesting" ? " 请求中" : "");
+    const gDisp = t.gpu_label || accelDisplay(t.gpu, t.high_mem);
+    return `
+      <div class="req-tab ${activeReqTab === t.task_id ? "active" : ""}" onclick="selectReqTab('${t.task_id}')">
+        ${dot}
+        <span>${escapeHtml(t.account_short)} · ${escapeHtml(gDisp)}${rem}</span>
+        <button type="button" class="req-tab-close" title="关闭并停止该任务" onclick="event.stopPropagation();removeReqTask('${t.task_id}')">×</button>
+      </div>`;
+  }).join("");
+  tabBarEl.innerHTML = homeTabHtml + tabsHtml +
+    `<button type="button" class="req-tab-new ${activeReqTab === "new" ? "active" : ""}" onclick="selectReqTab('new')">＋ 新建任务</button>`;
+
+  const showHome = activeReqTab === "home";
+  const showNew = activeReqTab === "new";
+  const showDetail = !showHome && !showNew;
+  document.getElementById("reqHomePane").classList.toggle("hidden", !showHome);
+  document.getElementById("reqTaskWorkPane").classList.toggle("hidden", showHome);
+
+  const phaseLabel = {
+    checking: ["检查中", "badge blue"],
+    requesting: ["正在请求 GPU", "badge burn"],
+    waiting: ["倒计时等待", "badge blue"],
+    acquired: ["已申请成功！", "badge ok"],
+    stopped: ["已手动停止", "badge"],
+    failed: ["申请未成功", "badge err"],
+  };
+
+  // Home overview task list
+  const hqBadge = document.getElementById("reqHomeQueueBadge");
+  if (hqBadge) {
+    hqBadge.textContent = `${activeCount} 个运行中 · 共 ${tasks.length} 项`;
+    hqBadge.className = activeCount > 0 ? "badge blue" : "badge";
+  }
+  const homeTaskEl = document.getElementById("reqHomeTaskList");
+  if (homeTaskEl) {
+    homeTaskEl.innerHTML = tasks.length
+      ? tasks.map((t) => {
+        const [pTxt, pCls] = phaseLabel[t.phase] || ["空闲", "badge"];
+        const rem = t.active && t.phase === "waiting" && t.next_attempt_ts > 0
+          ? `下次 ${fmtMMSS(t.next_attempt_ts - req.now_ts)}`
+          : (t.phase === "requesting" ? "请求中..." : "");
+        const gDisp = t.gpu_label || accelDisplay(t.gpu, t.high_mem);
+        return `
+          <div class="task-row" style="cursor:pointer" onclick="selectReqTab('${t.task_id}')">
+            <div class="task-row-top">
+              <div class="task-title">
+                <span class="${pCls}">${pTxt}</span>
+                <span>${escapeHtml(t.account_short)} · ${escapeHtml(gDisp)}</span>
+                <span class="empty-hint">(${escapeHtml(t.session_name)})</span>
+              </div>
+              <div class="task-btns">
+                ${rem ? `<span class="task-cd">${rem}</span>` : ""}
+                ${t.active ? `<button type="button" class="pill-btn danger xs" onclick="event.stopPropagation();stopReqTask('${t.task_id}')">⏹ 停止</button>` : `<button type="button" class="pill-btn xs" onclick="event.stopPropagation();removeReqTask('${t.task_id}')">✕ 移除</button>`}
+              </div>
+            </div>
+            <div class="task-sub">
+              <span>${escapeHtml(t.last_result)}</span>
+              <span class="empty-hint">第 ${t.attempt_count} 轮 · 每 ${t.interval_sec}s</span>
+            </div>
+          </div>`;
+      }).join("")
+      : '<div class="empty-hint" style="padding:12px;text-align:center">暂无抢卡任务，点击上方「＋ 新建任务」即可申请一张或多张显卡</div>';
+  }
+
+  const btnAdd = document.getElementById("btnReqAdd");
+  const btnR = document.getElementById("tdBtnRetry");
+  const btnS = document.getElementById("tdBtnStop");
+  const btnC = document.getElementById("tdBtnClose");
+
+  if (showNew) {
+    document.getElementById("reqFormHeading").textContent = "新建显卡申请任务";
+    const fb = document.getElementById("reqFormBadge");
+    fb.textContent = "可编辑配置";
+    fb.className = "badge blue";
+    btnAdd.disabled = false;
+    btnAdd.textContent = "▶ 开始申请";
+
+    document.getElementById("tdTitle").textContent = "待启动的新任务";
+    const pb = document.getElementById("tdPhaseBadge");
+    pb.textContent = "未启动";
+    pb.className = "badge";
+    const cd = document.getElementById("tdCountdown");
+    cd.textContent = "未启动";
+    cd.className = "req-countdown idle";
+    document.getElementById("tdLastResult").textContent = "在左侧选好账号、目标显卡、间隔和会话名后，点击「▶ 开始申请」。";
+    document.getElementById("tdSession").textContent = document.getElementById("inReqSession").value || "--";
+    document.getElementById("tdAttempts").textContent = "0 次";
+    document.getElementById("tdInterval").textContent = `${document.getElementById("inReqInterval").value || 120}s`;
+    document.getElementById("tdLastAt").textContent = "--";
+    btnR.disabled = true;
+    btnS.disabled = true;
+    btnC.disabled = true;
+    document.getElementById("tdLogFeed").innerHTML = '<div class="empty-hint" style="padding:14px;text-align:center">启动后将在此实时显示本任务的每轮申请记录</div>';
+  } else if (showDetail) {
+    const cur = tasks.find((t) => t.task_id === activeReqTab);
+    if (cur) {
+      const [pTxt, pCls] = phaseLabel[cur.phase] || ["空闲", "badge"];
+      const gDisp = cur.gpu_label || accelDisplay(cur.gpu, cur.high_mem);
+      document.getElementById("reqFormHeading").textContent = `当前任务配置（${cur.account_short} · ${gDisp}）`;
+      const fb = document.getElementById("reqFormBadge");
+      fb.textContent = cur.active ? "运行中" : pTxt;
+      fb.className = pCls;
+      btnAdd.disabled = false;
+      btnAdd.textContent = "＋ 用当前配置再新开一卡";
+
+      document.getElementById("tdTitle").textContent = `${cur.account_short} · ${gDisp} 申请任务`;
+      const pb = document.getElementById("tdPhaseBadge");
+      pb.textContent = pTxt;
+      pb.className = pCls;
+      const cd = document.getElementById("tdCountdown");
+      if (cur.active && cur.phase === "waiting" && cur.next_attempt_ts > 0) {
+        cd.textContent = `下次重试 ${fmtMMSS(cur.next_attempt_ts - req.now_ts)}`;
+        cd.className = "req-countdown";
+      } else if (cur.phase === "requesting") {
+        cd.textContent = `正在申请 ${gDisp}...`;
+        cd.className = "req-countdown";
+      } else if (cur.phase === "acquired") {
+        cd.textContent = `${cur.account_short} · ${gDisp} 已就绪！`;
+        cd.className = "req-countdown ok";
+      } else {
+        cd.textContent = pTxt;
+        cd.className = "req-countdown idle";
+      }
+      document.getElementById("tdLastResult").textContent = cur.last_result || "";
+      document.getElementById("tdSession").textContent = cur.session_name;
+      document.getElementById("tdAttempts").textContent = `${cur.attempt_count} 次`;
+      document.getElementById("tdInterval").textContent = `${cur.interval_sec}s`;
+      document.getElementById("tdLastAt").textContent = cur.last_attempt_at || "--";
+
+      btnR.disabled = !(cur.active && cur.phase === "waiting");
+      btnS.disabled = !cur.active;
+      btnC.disabled = false;
+      btnR.onclick = () => retryReqTask(cur.task_id);
+      btnS.onclick = () => stopReqTask(cur.task_id);
+      btnC.onclick = () => removeReqTask(cur.task_id);
+
+      const tlogs = cur.logs || [];
+      document.getElementById("tdLogFeed").innerHTML = tlogs.length
+        ? tlogs.map((it) => `
+          <div class="feed-item">
+            <span class="feed-time">${escapeHtml(it.time)}</span>
+            <span class="feed-tag ${escapeHtml(it.level || "info")}">${it.level === "ok" ? "成功" : it.level === "warn" ? "等待" : it.level === "err" ? "失败" : "信息"}</span>
+            <span>${escapeHtml(it.text)}</span>
+          </div>`).join("")
+        : '<div class="empty-hint" style="padding:12px;text-align:center">暂无本任务日志</div>';
+    }
+  }
+
+  // Active GPU quick-release box inside Request View (with Jump-to-Monitor button!)
+  document.getElementById("btnReleaseAllTop").disabled = allSess.length === 0;
+  const relList = document.getElementById("activeGpuReleaseList");
+  relList.innerHTML = allSess.length
+    ? allSess.map((sess) => `
+      <div class="active-gpu-row">
+        <div>
+          <b>${escapeHtml(sess.account_short)} · ${escapeHtml(accelDisplay(sess.hardware, /high/i.test(sess.shape || "")))}</b>
+          <span class="empty-hint" style="margin-left:6px">会话 ${escapeHtml(sess.name)} · ${escapeHtml(sess.shape)}</span>
+        </div>
+        <div style="display:flex;gap:6px">
+          <button type="button" class="pill-btn xs" onclick="jumpToGpuMonitor('${escapeHtml(sess.key)}')">📊 跳转监控</button>
+          <button type="button" class="pill-btn danger xs" onclick="promptReleaseSession('${escapeHtml(sess.key)}')">⏹ 释放显卡</button>
+        </div>
+      </div>`).join("")
+    : '<span class="empty-hint">当前所有账号均无运行中的 GPU 会话</span>';
+
+  // Global logs feed
+  const logs = req.logs || [];
+  const logWrap = document.getElementById("reqLogFeed");
+  logWrap.innerHTML = logs.length
+    ? logs.map((it) => `
+      <div class="feed-item">
+        <span class="feed-time">${escapeHtml(it.time)}</span>
+        <span class="feed-tag ${escapeHtml(it.level || "info")}">${it.level === "ok" ? "成功" : it.level === "warn" ? "等待" : it.level === "err" ? "失败" : "信息"}</span>
+        <span>${escapeHtml(it.text)}</span>
+      </div>`).join("")
+    : '<div class="empty-hint" style="padding:12px;text-align:center">暂无申请日志</div>';
+
+  if (alerts.length > 0) {
+    const newest = alerts[0];
+    if (lastSeenAlertId === 0) {
+      lastSeenAlertId = newest.id;
+    } else if (newest.id > lastSeenAlertId) {
+      lastSeenAlertId = newest.id;
+      showToast(`${newest.title}：${newest.body}`, 5500);
+    }
+  }
+}
+
+function pickReqAcc(aid) {
+  formReqAcc = aid;
+  syncReqChoiceUI();
+}
+
+async function stopReqTask(tid) {
+  const tasks = (latestState && latestState.requester && latestState.requester.tasks) || [];
+  const t = tasks.find((x) => x.task_id === tid);
+  const label = t ? `${t.account_short} · ${t.gpu_label || accelDisplay(t.gpu, t.high_mem)} (${t.session_name})` : tid;
+  openConfirmModal({
+    title: "确认停止该抢卡任务？",
+    text: `即将停止任务：${label}\n\n停止后不再继续轮询申请，已打开的标签页仍会保留当前日志。`,
+    confirmText: "确认停止",
+    onConfirm: async () => {
+      await apiPost("/api/requester/stop_task", { task_id: tid });
+      showToast("已停止该抢卡任务");
+      pollNow();
+    },
+  });
+}
+async function retryReqTask(tid) {
+  await apiPost("/api/requester/retry_task", { task_id: tid });
+  pollNow();
+}
+async function removeReqTask(tid) {
+  const tasks = (latestState && latestState.requester && latestState.requester.tasks) || [];
+  const t = tasks.find((x) => x.task_id === tid);
+  if (t && t.active) {
+    const label = `${t.account_short} · ${t.gpu_label || accelDisplay(t.gpu, t.high_mem)} (${t.session_name})`;
+    openConfirmModal({
+      title: "确认停止并关闭运行中的任务标签？",
+      text: `任务 ${label} 仍在运行中。\n关闭标签将同时终止该抢卡任务，确认继续？`,
+      confirmText: "停止并关闭",
+      onConfirm: async () => {
+        await apiPost("/api/requester/remove_task", { task_id: tid });
+        showToast("已停止并关闭该任务标签");
+        pollNow();
+      },
+    });
+    return;
+  }
+  await apiPost("/api/requester/remove_task", { task_id: tid });
+  pollNow();
+}
+
+function renderLedger(ledger, accountsCfg) {
+  if (!ledger) return;
+  document.getElementById("tabHistoryBtn").textContent = `历史账单 (${ledger.total_sessions || 0})`;
+  document.getElementById("hTotCredits").textContent = `${Number(ledger.total_credits || 0).toFixed(2)} CU`;
+  document.getElementById("hTotDuration").textContent = fmtDuration(ledger.total_duration_sec || 0);
+  document.getElementById("hTotSessions").textContent = `${ledger.total_sessions || 0} 次`;
+
+  const ba = ledger.by_account || {};
+  const accItems = Object.values(ba);
+  document.getElementById("hAccSplit").textContent = accItems.length
+    ? accItems.map((a) => `${a.label}: ${Number(a.credits).toFixed(2)}`).join(" · ")
+    : "--";
+  document.getElementById("hAccDur").textContent = accItems.length
+    ? accItems.map((a) => `${a.label}: ${fmtDuration(a.duration_sec)}`).join(" · ")
+    : "--";
+
+  // Dynamic account filter pills
+  const filterWrap = document.getElementById("histAccFilter");
+  const accBtns = [{ id: "all", label: "全部账号" }].concat(
+    (accountsCfg || []).map((a) => ({ id: a.id, label: a.short_name || a.id }))
+  );
+  filterWrap.innerHTML = accBtns.map((b) =>
+    `<button type="button" class="seg-btn ${histFilterAcc === b.id ? "active" : ""}" onclick="setHistFilter('${escapeHtml(b.id)}')">${escapeHtml(b.label)}</button>`
+  ).join("");
+
+  const hwWrap = document.getElementById("hHwChips");
+  const hws = ledger.by_hardware || [];
+  hwWrap.innerHTML = hws.length
+    ? hws.map((h) => `<span class="hw-chip">${escapeHtml(h.hardware)} · ${fmtDuration(h.duration_sec)} · <b>${Number(h.credits).toFixed(2)} CU</b></span>`).join("")
+    : '<span class="empty-hint">暂无历史记录</span>';
+
+  const recs = (ledger.records || []).filter((r) => histFilterAcc === "all" || r.account_id === histFilterAcc);
+  const tbody = document.getElementById("historyBody");
+  if (!recs.length) {
+    tbody.innerHTML = '<tr><td colspan="11" style="text-align:center;color:var(--text-3);padding:26px">暂无符合条件的使用记录</td></tr>';
+    return;
+  }
+  tbody.innerHTML = recs.map((r) => {
+    const isRun = r.status === "running";
+    const stHtml = isRun ? '<span class="badge burn">运行中</span>' : '<span class="badge ok">已结束</span>';
+    const balStr = (r.start_balance != null && r.last_balance != null)
+      ? `${Number(r.start_balance).toFixed(2)} → ${Number(r.last_balance).toFixed(2)}`
+      : "--";
+    const peakStr = r.peak_vram_mib > 0
+      ? `${Math.round(r.peak_vram_mib).toLocaleString()} MiB / ${Number(r.peak_power_w || 0).toFixed(0)}W`
+      : "--";
+    const cuTag = r.credits_mode === "actual" ? "" : "≈";
+    return `
+      <tr>
+        <td>${stHtml}</td>
+        <td>${escapeHtml(r.account_label)}</td>
+        <td>${escapeHtml(r.session_name)}</td>
+        <td><b>${escapeHtml(r.gpu_model || r.hardware)}</b></td>
+        <td>${escapeHtml(r.start_str)}</td>
+        <td>${escapeHtml(r.end_str)}</td>
+        <td>${fmtDuration(r.duration_sec)}</td>
+        <td>${Number(r.rate_per_hr || 0).toFixed(2)}/hr</td>
+        <td style="color:var(--ios-amber);font-weight:700">${cuTag}${Number(r.credits_used || 0).toFixed(2)}</td>
+        <td style="color:var(--text-2)">${balStr}</td>
+        <td style="color:var(--text-2)">${peakStr}</td>
+      </tr>`;
+  }).join("");
+}
+
+function setHistFilter(accId) {
+  histFilterAcc = accId;
+  if (latestState) renderLedger(latestState.ledger, latestState.settings && latestState.settings.accounts);
+}
+
+function renderState(st) {
+  latestState = st;
+
+  const orb = document.getElementById("statusOrb");
+  orb.className = "status-orb " + (st.status_level || "ok");
+  document.getElementById("statusChip").textContent = st.status_text || "就绪";
+  document.getElementById("updatedLabel").textContent = "更新 " + (st.updated_at || "--:--:--");
+  document.getElementById("btnPause").textContent = st.paused ? "▶ 继续" : "暂停";
+
+  const sec = Number((st.settings && st.settings.refresh_sec) || 20);
+  document.querySelectorAll("#intervalSeg .seg-btn").forEach((b) => {
+    b.classList.toggle("active", Number(b.dataset.sec) === sec);
+  });
+
+  renderAccountsGrid(st);
+
+  const tel = st.telemetry;
+  if (tel && tel.gpu && !tel.gpu.error) {
+    const g = tel.gpu;
+    const h = tel.host || {};
+    document.getElementById("gpuName").textContent = `GPU · ${g.name}`;
+    document.getElementById("gpuDriver").textContent = `Driver ${g.driver || "--"}`;
+
+    const ug = g.util_gpu ?? 0;
+    const mu = g.mem_used_mib ?? 0, mt = g.mem_total_mib ?? 1;
+    const vramPct = 100 * mu / mt;
+    const pw = g.power_draw_w ?? 0, pl = g.power_limit_w ?? 100;
+    const tc = g.temp_c ?? 0;
+
+    setRing("ringGpu", ug / 100);
+    document.getElementById("valGpu").textContent = `${Math.round(ug)}%`;
+    document.getElementById("subGpu").textContent = `带宽 ${g.util_mem != null ? Math.round(g.util_mem) + "%" : "--"}`;
+
+    setRing("ringVram", mu / mt);
+    document.getElementById("valVram").textContent = `${vramPct.toFixed(1)}%`;
+    document.getElementById("subVram").textContent = `${(mu/1024).toFixed(1)}/${(mt/1024).toFixed(1)}G`;
+
+    setRing("ringPower", pl > 0 ? pw / pl : 0);
+    document.getElementById("valPower").textContent = `${pw.toFixed(0)}W`;
+    document.getElementById("subPower").textContent = `上限 ${pl.toFixed(0)}W`;
+
+    setRing("ringTemp", tc / 95);
+    document.getElementById("valTemp").textContent = `${Math.round(tc)}°C`;
+    document.getElementById("subTemp").textContent = `档位 ${g.pstate || "--"}`;
+
+    const cpuPct = h.cpu_pct ?? 0;
+    const mem = h.mem || {};
+    document.getElementById("hostCpuTxt").textContent = `${cpuPct.toFixed(1)}% (${h.cpu_count || 0}核)`;
+    document.getElementById("barCpu").style.width = `${Math.min(100, cpuPct)}%`;
+
+    const du = h.disk_used_gb ?? 0, dt = h.disk_total_gb ?? 1, df = h.disk_free_gb ?? 0;
+    document.getElementById("hostDiskTxt").textContent = `${du.toFixed(1)}/${dt.toFixed(0)}GB (余${df.toFixed(0)}G)`;
+    document.getElementById("barDisk").style.width = `${Math.min(100, (100 * du / dt))}%`;
+
+    document.getElementById("spClocks").textContent = g.clock_gpu_mhz ? `${Math.round(g.clock_gpu_mhz)} / ${Math.round(g.clock_mem_mhz || 0)} MHz` : "--";
+    document.getElementById("spRam").textContent = mem.total_gb ? `${mem.used_gb.toFixed(1)} / ${mem.total_gb.toFixed(1)} GB` : "--";
+    document.getElementById("spLoad").textContent = (h.loadavg || []).map((x) => Number(x).toFixed(2)).join(" / ") || "--";
+    const up = h.uptime_sec || 0;
+    document.getElementById("spUptime").textContent = `${Math.floor(up/3600)}h${String(Math.floor((up%3600)/60)).padStart(2,"0")}m`;
+
+    document.getElementById("legGpu").textContent = `${ug.toFixed(0)}%`;
+    document.getElementById("legVram").textContent = `${vramPct.toFixed(1)}%`;
+    document.getElementById("legPower").textContent = `${pw.toFixed(1)}W`;
+    document.getElementById("legTemp").textContent = `${tc.toFixed(0)}°C`;
+
+    const procs = tel.procs || [];
+    const gpuCnt = procs.filter((p) => p.gpu_mib > 0).length;
+    document.getElementById("procCountBadge").textContent = `${procs.length} 进程 · ${gpuCnt} GPU`;
+    const tbody = document.getElementById("procBody");
+    tbody.innerHTML = procs.length
+      ? procs.map((p) => `
+        <tr>
+          <td>${p.pid}</td>
+          <td>${p.gpu_mib > 0 ? `<span class="vram-tag">${p.gpu_mib.toLocaleString()}</span>` : "-"}</td>
+          <td>${Number(p.cpu_pct).toFixed(1)}</td>
+          <td>${Number(p.mem_pct).toFixed(1)}</td>
+          <td>${escapeHtml(p.etime)}</td>
+          <td class="td-cmd" title="${escapeHtml(p.cmd)}">${escapeHtml(p.cmd)}</td>
+        </tr>`).join("")
+      : '<tr><td colspan="6" style="text-align:center;color:var(--text-3);padding:20px">当前无活跃训练作业进程</td></tr>';
+
+    const logs = tel.logs || {};
+    const cands = logs.candidates || ["auto"];
+    const logSel = document.getElementById("logSelect");
+    const wantLog = (st.settings && st.settings.log_path) || "auto";
+    if (!cands.includes(wantLog)) cands.push(wantLog);
+    logSel.innerHTML = cands.map((c) => `<option value="${escapeHtml(c)}" ${c === wantLog ? "selected" : ""}>${escapeHtml(c === "auto" ? "auto (自动最新日志)" : c)}</option>`).join("");
+
+    const zips = logs.zips || [];
+    const zStr = zips.length ? zips.slice(0, 4).map((z) => `${z.name}(${Math.round(z.size_kb)}KB)`).join(" · ") : "暂无产物";
+    document.getElementById("artifactsBar").textContent = `日志: ${logs.chosen || "无"}  |  产物: ${zStr}`;
+
+    const logBox = document.getElementById("logBox");
+    const wasBottom = (logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight) < 40;
+    logBox.textContent = (logs.tail && logs.tail.length) ? logs.tail.join("\n") : "(暂无日志输出)";
+    if (wasBottom) logBox.scrollTop = logBox.scrollHeight;
+  } else {
+    document.getElementById("gpuName").textContent = "GPU 硬件实时遥测（当前无活跃会话）";
+    document.getElementById("gpuDriver").textContent = "闲置";
+    ["ringGpu","ringVram","ringPower","ringTemp"].forEach((id) => setRing(id, 0));
+    ["valGpu","valVram","valPower","valTemp"].forEach((id) => document.getElementById(id).textContent = "--");
+    document.getElementById("procCountBadge").textContent = "0 个进程";
+    document.getElementById("procBody").innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--text-3);padding:20px">当前无运行中的 GPU 会话</td></tr>';
+  }
+
+  const hist = st.history || { gpu_util: [], vram_pct: [], power_w: [], temp_c: [] };
+  const plRef = (tel && tel.gpu && tel.gpu.power_limit_w) ? tel.gpu.power_limit_w : null;
+  drawChart("canvasUtil", hist.gpu_util, hist.vram_pct, "#007AFF", "#5856D6", 100, null);
+  drawChart("canvasPower", hist.power_w, hist.temp_c, "#D97706", "#E11D48", "auto", plRef);
+  renderLedger(st.ledger, st.settings && st.settings.accounts);
+  renderRequesterAndAlerts(st);
+}
+
+async function pollNow() {
+  if (pollingBusy) return;
+  pollingBusy = true;
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 3500);
+    const res = await fetch("/api/state", { cache: "no-store", signal: ctrl.signal });
+    clearTimeout(timer);
+    if (res.ok) {
+      const st = await res.json();
+      renderState(st);
+    }
+  } catch (e) {
+  } finally {
+    pollingBusy = false;
+  }
+}
+
+// Settings modal (dynamic 1..5 accounts)
+function renderAccountsEditor() {
+  const wrap = document.getElementById("accountsEditorList");
+  document.getElementById("btnAddAccount").disabled = editingAccounts.length >= MAX_ACCOUNTS;
+  wrap.innerHTML = editingAccounts.map((a, idx) => `
+    <div class="acc-edit-card">
+      <div class="acc-edit-head">
+        <div style="display:flex;align-items:center;gap:8px">
+          <span class="badge blue">#${idx + 1} (${escapeHtml(a.id)})</span>
+          <label class="toggle-pill"><input type="checkbox" ${a.enabled ? "checked" : ""} onchange="editingAccounts[${idx}].enabled=this.checked" /> 启用</label>
+        </div>
+        ${editingAccounts.length > 1 ? `<button type="button" class="pill-btn danger xs" onclick="removeEditAccount(${idx})">删除账号</button>` : ""}
+      </div>
+      <div class="choice-grid cols-2">
+        <div class="form-group">
+          <label>显示名称</label>
+          <input class="glass-input" type="text" value="${escapeHtml(a.name)}" oninput="editingAccounts[${idx}].name=this.value" />
+        </div>
+        <div class="form-group">
+          <label>语音简称 / 认证方式</label>
+          <div class="form-row">
+            <input class="glass-input" style="width:90px;flex:none" type="text" value="${escapeHtml(a.short_name)}" oninput="editingAccounts[${idx}].short_name=this.value" />
+            <select class="glass-select" onchange="editingAccounts[${idx}].auth_type=this.value;renderAccountsEditor()">
+              <option value="oauth2" ${a.auth_type === "oauth2" ? "selected" : ""}>OAuth2 (系统默认)</option>
+              <option value="adc" ${a.auth_type === "adc" ? "selected" : ""}>ADC (JSON 凭据)</option>
+            </select>
+          </div>
+        </div>
+      </div>
+      ${a.auth_type === "adc" ? `
+      <div class="form-group">
+        <label>ADC 凭据 JSON 路径</label>
+        <div class="form-row">
+          <input id="accAdc_${idx}" class="glass-input" type="text" value="${escapeHtml(a.adc_path || "")}" oninput="editingAccounts[${idx}].adc_path=this.value" />
+          <button type="button" class="pill-btn xs" onclick="browseAccField(${idx},'adc_path','accAdc_${idx}')">浏览</button>
+        </div>
+      </div>` : ""}
+      <div class="form-group">
+        <label>Sessions 配置文件路径（OAuth2 主号可留空）</label>
+        <div class="form-row">
+          <input id="accCfg_${idx}" class="glass-input" type="text" value="${escapeHtml(a.config_path || "")}" oninput="editingAccounts[${idx}].config_path=this.value" />
+          <button type="button" class="pill-btn xs" onclick="browseAccField(${idx},'config_path','accCfg_${idx}')">浏览</button>
+        </div>
+      </div>
+    </div>`).join("");
+}
+
+function openSettingsModal() {
+  if (!latestState || !latestState.settings) return;
+  const s = latestState.settings;
+  document.getElementById("inColabExe").value = s.colab_exe || "";
+  document.getElementById("inLogPath").value = s.log_path || "auto";
+  editingAccounts = JSON.parse(JSON.stringify(s.accounts || []));
+  renderAccountsEditor();
+  document.getElementById("settingsModal").classList.add("open");
+}
+
+function removeEditAccount(idx) {
+  if (editingAccounts.length <= 1) return;
+  const acc = editingAccounts[idx];
+  const nm = acc ? (acc.name || acc.id) : `#${idx + 1}`;
+  openConfirmModal({
+    title: "确认从看板移除该账号？",
+    text: `即将移除：${nm}\n\n仅从监控看板中移除配置，不会删除你电脑上的 Google 授权凭据 JSON 文件，后续可随时重新添加。`,
+    confirmText: "确认移除",
+    onConfirm: () => {
+      editingAccounts.splice(idx, 1);
+      renderAccountsEditor();
+      showToast("已移除账号（点击「保存配置并刷新」后生效）");
+    },
+  });
+}
+
+async function browseAccField(idx, field, inputId) {
+  if (!window.pywebview || !window.pywebview.api) return;
+  const path = await window.pywebview.api.browse_file();
+  if (path) {
+    editingAccounts[idx][field] = path;
+    const el = document.getElementById(inputId);
+    if (el) el.value = path;
+  }
+}
+
+document.getElementById("btnAddAccount").onclick = () => {
+  if (editingAccounts.length >= MAX_ACCOUNTS) {
+    showToast(`最多支持 ${MAX_ACCOUNTS} 个账号`);
+    return;
+  }
+  const used = new Set(editingAccounts.map((a) => a.id));
+  let n = editingAccounts.length + 1;
+  while (used.has(`acc${n}`)) n++;
+  const baseDir = (editingAccounts[1] && editingAccounts[1].adc_path)
+    ? editingAccounts[1].adc_path.replace(/[\\/][^\\/]+$/, "")
+    : "";
+  const sep = baseDir.includes("\\") ? "\\" : "/";
+  editingAccounts.push({
+    id: `acc${n}`,
+    name: `账号 ${n} · 备用`,
+    short_name: `账号${n}`,
+    auth_type: "adc",
+    adc_path: baseDir ? `${baseDir}${sep}account${n}_adc.json` : "",
+    config_path: baseDir ? `${baseDir}${sep}sessions_account${n}.json` : "",
+    enabled: true,
+  });
+  renderAccountsEditor();
+};
+
+function closeModal(id) { document.getElementById(id).classList.remove("open"); }
+async function browseInto(inputId) {
+  if (!window.pywebview || !window.pywebview.api) return;
+  const path = await window.pywebview.api.browse_file();
+  if (path) document.getElementById(inputId).value = path;
+}
+async function saveSettingsModal() {
+  await apiPost("/api/save_settings", {
+    colab_exe: document.getElementById("inColabExe").value,
+    log_path: document.getElementById("inLogPath").value,
+    accounts: editingAccounts,
+  });
+  closeModal("settingsModal");
+  showToast("账号与设置已保存");
+  pollNow();
+}
+
+// Event bindings
+document.querySelectorAll("#viewNav .seg-btn").forEach((btn) => {
+  btn.onclick = () => switchView(btn.dataset.view);
+});
+document.getElementById("reqLivePill").onclick = () => switchView("request");
+document.querySelectorAll("#intervalSeg .seg-btn").forEach((btn) => {
+  btn.onclick = () => apiPost("/api/set_interval", { seconds: Number(btn.dataset.sec) }).then(pollNow);
+});
+document.getElementById("btnRefresh").onclick = () => apiPost("/api/refresh").then(pollNow);
+document.getElementById("btnPause").onclick = () => apiPost("/api/toggle_pause").then(pollNow);
+document.getElementById("btnSettings").onclick = openSettingsModal;
+document.getElementById("btnBrowser").onclick = async () => {
+  const res = await apiPost("/api/open_browser");
+  if (res && res.ok) showToast(`已在浏览器中打开 ${res.url}`);
+};
+document.getElementById("btnQuickVoice").onclick = async () => {
+  const cur = latestState && latestState.settings ? (latestState.settings.voice_enabled !== false) : true;
+  await apiPost("/api/alerts/config", { voice_enabled: !cur });
+  showToast(!cur ? "已开启中文语音播报" : "已静音语音播报");
+  pollNow();
+};
+document.getElementById("logSelect").onchange = (e) => {
+  apiPost("/api/set_log_path", { log_path: e.target.value }).then(pollNow);
+};
+
+// Requester form bindings
+document.querySelectorAll("#reqGpuChoices .choice-tile").forEach((btn) => {
+  btn.onclick = () => { formReqGpu = btn.dataset.gpu; syncReqChoiceUI(); };
+});
+document.querySelectorAll("#reqIntervalSeg .seg-btn").forEach((btn) => {
+  btn.onclick = () => { document.getElementById("inReqInterval").value = btn.dataset.sec; syncReqChoiceUI(); };
+});
+document.getElementById("inReqInterval").oninput = syncReqChoiceUI;
+document.getElementById("chkVoice").onchange = (e) => apiPost("/api/alerts/config", { voice_enabled: e.target.checked }).then(pollNow);
+document.getElementById("chkNotify").onchange = (e) => apiPost("/api/alerts/config", { notify_enabled: e.target.checked }).then(pollNow);
+document.getElementById("btnTestAcq").onclick = () => apiPost("/api/alerts/test", { kind: "acquired", account_id: formReqAcc, gpu: formReqGpu }).then(pollNow);
+document.getElementById("btnTestRel").onclick = () => apiPost("/api/alerts/test", { kind: "released", account_id: formReqAcc, gpu: formReqGpu }).then(pollNow);
+
+document.getElementById("btnReqAdd").onclick = async () => {
+  const intervalSec = Math.max(15, Math.min(3600, Number(document.getElementById("inReqInterval").value) || 120));
+  document.getElementById("inReqInterval").value = intervalSec;
+  const hmChk = document.getElementById("chkReqHighMem");
+  const res = await apiPost("/api/requester/add", {
+    account_id: formReqAcc,
+    gpu: formReqGpu,
+    high_mem: Boolean(hmChk && !hmChk.disabled && hmChk.checked),
+    interval_sec: intervalSec,
+    session_name: document.getElementById("inReqSession").value,
+    mode: document.getElementById("selReqMode").value,
+  });
+  if (res && res.ok) {
+    activeReqTab = res.task_id;
+    showToast(`已创建标签并启动抢卡 (${res.session_name})`);
+  } else {
+    showToast((res && res.message) || "启动失败");
+  }
+  pollNow();
+};
+document.getElementById("btnReqStopAll").onclick = () => {
+  const activeCount = (latestState && latestState.requester && latestState.requester.active_count) || 0;
+  if (!activeCount) return;
+  openConfirmModal({
+    title: `确认停止全部 ${activeCount} 个抢卡任务？`,
+    text: `当前有 ${activeCount} 个正在运行中的算力申请任务。\n停止后所有任务均不再自动重试。`,
+    confirmText: "确认全部停止",
+    onConfirm: async () => {
+      await apiPost("/api/requester/stop_all");
+      showToast("已停止全部抢卡任务");
+      pollNow();
+    },
+  });
+};
+document.getElementById("btnReqClearLogs").onclick = () => {
+  openConfirmModal({
+    title: "确认清空全部申请汇总日志？",
+    text: "将清空首页的「全部任务与通知汇总日志」记录（不影响运行中的任务和历史账单）。",
+    confirmText: "确认清空",
+    onConfirm: async () => {
+      await apiPost("/api/requester/clear_logs");
+      showToast("已清空汇总日志");
+      pollNow();
+    },
+  });
+};
+document.getElementById("btnReleaseAllTop").onclick = promptReleaseAllSessions;
+
+document.getElementById("confirmGuardInput").oninput = (e) => {
+  if (!pendingConfirmRequiredText) return;
+  const ok = String(e.target.value || "").trim() === pendingConfirmRequiredText;
+  document.getElementById("btnConfirmAction").disabled = !ok;
+};
+document.getElementById("btnConfirmAction").onclick = async () => {
+  if (pendingConfirmRequiredText) {
+    const val = String(document.getElementById("confirmGuardInput").value || "").trim();
+    if (val !== pendingConfirmRequiredText) {
+      showToast(`请完整输入「${pendingConfirmRequiredText}」`);
+      return;
+    }
+  }
+  const fn = pendingConfirmHandler;
+  closeConfirmModal();
+  if (typeof fn === "function") await fn();
+};
+
+document.getElementById("btnExportCsv").onclick = async () => {
+  if (!window.pywebview || !window.pywebview.api) { showToast("请在桌面窗口中使用导出 CSV 功能"); return; }
+  const res = await window.pywebview.api.export_history_csv();
+  if (res && res.ok) showToast(`已导出 ${res.rows} 条记录到 ${res.path}`);
+  else if (res && !res.cancelled) showToast("导出失败: " + (res.message || ""));
+};
+document.getElementById("btnClearEnded").onclick = () => {
+  const rows = (latestState && latestState.ledger && latestState.ledger.rows) || [];
+  const endedCnt = rows.filter((r) => !r.active).length;
+  if (endedCnt === 0) {
+    showToast("当前没有已结束的历史账单记录可清理");
+    return;
+  }
+  openConfirmModal({
+    title: `确认永久删除 ${endedCnt} 条已结束的历史账单？`,
+    text: `即将从本机持久化账单中永久删除 ${endedCnt} 条已结束的 GPU/TPU 使用记录，删除后无法恢复。\n建议先点击「⬇ 导出 CSV 账单」留底备份。`,
+    confirmText: "永久删除历史记录",
+    requireText: "确认删除",
+    onConfirm: async () => {
+      const res = await apiPost("/api/clear_ended");
+      if (res && res.ok) {
+        showToast(`已永久清理 ${res.removed} 条已结束历史记录`);
+        pollNow();
+      }
+    },
+  });
+};
+
+document.addEventListener("DOMContentLoaded", () => {
+  const track = document.getElementById("accountsTrack");
+  if (track) {
+    track.addEventListener("wheel", (e) => {
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && track.scrollWidth > track.clientWidth) {
+        e.preventDefault();
+        track.scrollLeft += e.deltaY;
+      }
+    }, { passive: false });
+  }
+  pollNow();
+  setInterval(pollNow, 1000);
+});
+window.addEventListener("resize", () => { if (latestState) renderState(latestState); });
+</script>
+</body>
+</html>
+"""
+
+
+def _bring_existing_window_to_front() -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        hwnd = user32.FindWindowW(None, WINDOW_TITLE)
+        if not hwnd:
+            found = []
+            WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+            def _cb(h, _lp):
+                length = user32.GetWindowTextLengthW(h)
+                if length > 0:
+                    buf = ctypes.create_unicode_buffer(length + 1)
+                    user32.GetWindowTextW(h, buf, length + 1)
+                    if buf.value.startswith(APP_TITLE):
+                        found.append(h)
+                        return False
+                return True
+
+            user32.EnumWindows(WNDENUMPROC(_cb), 0)
+            if found:
+                hwnd = found[0]
+        if hwnd:
+            user32.ShowWindow(hwnd, 9 if user32.IsIconic(hwnd) else 5)
+            cur_tid = kernel32.GetCurrentThreadId()
+            fg_hwnd = user32.GetForegroundWindow()
+            fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+            target_tid = user32.GetWindowThreadProcessId(hwnd, None)
+            if fg_tid and fg_tid != cur_tid:
+                user32.AttachThreadInput(fg_tid, cur_tid, True)
+            if target_tid and target_tid != cur_tid:
+                user32.AttachThreadInput(target_tid, cur_tid, True)
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+            if fg_tid and fg_tid != cur_tid:
+                user32.AttachThreadInput(fg_tid, cur_tid, False)
+            if target_tid and target_tid != cur_tid:
+                user32.AttachThreadInput(target_tid, cur_tid, False)
+    except Exception:
+        pass
+
+
+def _acquire_single_instance_mutex():
+    if sys.platform != "win32":
+        return None, True
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+    if kernel32.GetLastError() == 183:
+        if handle:
+            kernel32.CloseHandle(handle)
+        return None, False
+    return handle, True
+
+
+def main() -> int:
+    mutex_handle, is_primary = _acquire_single_instance_mutex()
+    if not is_primary:
+        _bring_existing_window_to_front()
+        return 0
+
+    srv = None
+    backend = None
+    try:
+        if sys.platform == "win32":
+            try:
+                ctypes.windll.shcore.SetProcessDpiAwareness(2)
+            except Exception:
+                try:
+                    ctypes.windll.user32.SetProcessDPIAware()
+                except Exception:
+                    pass
+
+        backend = MonitorBackend()
+        srv, port = start_local_server(backend)
+        backend.start()
+
+        win = webview.create_window(
+            title=WINDOW_TITLE,
+            url=f"http://127.0.0.1:{port}/",
+            js_api=DialogBridge(backend),
+            width=1380,
+            height=890,
+            min_size=(820, 640),
+            background_color="#F5F7FB",
+            text_select=True,
+        )
+        backend.window = win
+        win.events.closed += backend.shutdown
+
+        webview.start(gui="edgechromium", debug=False)
+        return 0
+    finally:
+        if backend is not None:
+            backend.shutdown()
+        if srv is not None:
+            try:
+                srv.shutdown()
+            except Exception:
+                pass
+        if mutex_handle and sys.platform == "win32":
+            try:
+                ctypes.windll.kernel32.CloseHandle(mutex_handle)
+            except Exception:
+                pass
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
