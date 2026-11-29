@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Colab Pro Multi-Account & Multi-GPU Real-Time Dashboard — White Liquid Glass v5.1.
+"""Colab Pro Multi-Account & Multi-GPU Real-Time Dashboard — White Liquid Glass v5.2.
 
 Features:
   - Dynamic 1–5 Colab Pro accounts management (OAuth2 / ADC, add/edit/enable/remove)
@@ -45,7 +45,7 @@ from pathlib import Path
 import webview
 
 APP_TITLE = "Colab Pro 算力监控看板"
-APP_VERSION = "5.1"
+APP_VERSION = "5.2"
 WINDOW_TITLE = f"{APP_TITLE} · {APP_VERSION}"
 MUTEX_NAME = "Local\\ColabProMonitorDashboard_SingleInstance_v2"
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
@@ -3818,6 +3818,41 @@ HTML_UI = r"""<!DOCTYPE html>
     line-height: 1.6;
   }
 
+  /* AI Collaboration Prompt Tab */
+  .prompt-card { flex: 1; min-height: 0; padding: 16px 18px; display: flex; flex-direction: column; gap: 11px; }
+  .prompt-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .prompt-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .btn-copy-xl {
+    padding: 11px 24px !important;
+    font-size: 14px !important;
+    font-weight: 800 !important;
+    border-radius: 14px !important;
+    letter-spacing: 0.2px;
+    box-shadow: 0 6px 18px rgba(0, 122, 255, 0.28);
+    transition: transform 0.12s ease, box-shadow 0.15s ease, background 0.15s ease;
+  }
+  .btn-copy-xl:hover { transform: translateY(-1px); box-shadow: 0 8px 22px rgba(0, 122, 255, 0.36); }
+  .btn-copy-xl.copied {
+    background: linear-gradient(135deg, #16A34A, #22C55E) !important;
+    border-color: #16A34A !important;
+    color: #FFFFFF !important;
+    box-shadow: 0 6px 18px rgba(22, 163, 74, 0.32);
+  }
+  .prompt-textarea {
+    flex: 1; min-height: 360px; width: 100%; resize: none;
+    border-radius: 14px; padding: 14px 16px;
+    background: rgba(255, 255, 255, 0.88);
+    border: 1px solid rgba(15, 23, 42, 0.11);
+    color: var(--text-1); font-family: var(--font-mono);
+    font-size: 12.2px; line-height: 1.62;
+    outline: none; overflow-y: auto;
+  }
+  .prompt-textarea:focus {
+    border-color: var(--ios-blue);
+    box-shadow: 0 0 0 3px rgba(0, 122, 255, 0.12);
+    background: #FFFFFF;
+  }
+
   .interval-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .interval-custom { width: 86px; flex: none; text-align: center; font-family: var(--font-mono); font-weight: 700; }
 
@@ -3964,6 +3999,7 @@ HTML_UI = r"""<!DOCTYPE html>
             <button class="seg-btn active" data-view="live">实时监控</button>
             <button class="seg-btn" data-view="request" id="tabReqBtn">显卡申请</button>
             <button class="seg-btn" data-view="history" id="tabHistoryBtn">历史账单 (0)</button>
+            <button class="seg-btn" data-view="prompt" id="tabPromptBtn">AI 提示词</button>
           </div>
         </div>
         <div class="controls-right">
@@ -4414,6 +4450,36 @@ HTML_UI = r"""<!DOCTYPE html>
         </div>
       </article>
     </div>
+
+    <!-- VIEW 4: AI COLLABORATION PROMPT -->
+    <div id="viewPrompt" class="view-pane hidden">
+      <article class="glass prompt-card">
+        <div class="prompt-toolbar">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <span class="card-title">AI 编程助手协作提示词（根据本机配置自动生成）</span>
+            <span id="promptSyncBadge" class="badge blue">已同步账号</span>
+          </div>
+          <div class="prompt-actions">
+            <div class="segmented" id="promptShellSeg">
+              <button type="button" class="seg-btn active" data-shell="powershell">PowerShell</button>
+              <button type="button" class="seg-btn" data-shell="bash">Bash</button>
+            </div>
+            <label class="toggle-pill" title="开启后把本机路径替换为通用占位符，方便截图或分享">
+              <input id="chkPromptSanitize" type="checkbox" /> 脱敏分享版
+            </label>
+            <button type="button" id="btnPromptReset" class="pill-btn">↺ 重新生成</button>
+            <button type="button" id="btnPromptCopy" class="pill-btn primary btn-copy-xl">📋 一键复制完整提示词</button>
+          </div>
+        </div>
+        <div class="specs-strip">
+          <span class="spec-pill">日志路径 <b>/content/&lt;任务名&gt;.log</b></span>
+          <span class="spec-pill">进度文件 <b>/content/task_progress.json</b></span>
+          <span class="spec-pill">看板地址 <b id="promptServerUrl">http://127.0.0.1:17865/</b></span>
+          <span class="spec-pill">当前在线 <b id="promptOnlineSess">0 个会话</b></span>
+        </div>
+        <textarea id="aiPromptBox" class="prompt-textarea" spellcheck="false" placeholder="正在根据本机账号配置生成协作提示词..."></textarea>
+      </article>
+    </div>
   </div>
 
   <div id="toastBar" class="toast-bar"></div>
@@ -4513,7 +4579,9 @@ function switchView(viewName) {
   document.getElementById("viewLive").classList.toggle("hidden", currentView !== "live");
   document.getElementById("viewRequest").classList.toggle("hidden", currentView !== "request");
   document.getElementById("viewHistory").classList.toggle("hidden", currentView !== "history");
+  document.getElementById("viewPrompt").classList.toggle("hidden", currentView !== "prompt");
   if (currentView === "live" && latestState) setTimeout(() => renderState(latestState), 30);
+  if (currentView === "prompt" && latestState) renderAiPromptPanel(latestState);
 }
 
 function fmtDuration(sec) {
@@ -5620,6 +5688,223 @@ function renderState(st) {
   drawChart("canvasPower", hist.power_w, hist.temp_c, "#D97706", "#E11D48", "auto", plRef);
   renderLedger(st.ledger, st.settings && st.settings.accounts);
   renderRequesterAndAlerts(st);
+  renderAiPromptPanel(st);
+}
+
+let promptShell = "powershell";
+let promptSanitize = false;
+let promptDirty = false;
+let lastPromptAutoSig = "";
+let copyBtnTimer = null;
+
+function buildAiPromptText(st) {
+  const s = (st && st.settings) || {};
+  const accs = (s.accounts || []).filter((a) => a.enabled !== false);
+  const allSess = (st && st.all_sessions) || [];
+  const serverUrl = (st && st.server_url) ? `${st.server_url.replace(/\/+$/, "")}/` : "http://127.0.0.1:17865/";
+  const isPs = promptShell === "powershell";
+  const san = promptSanitize;
+
+  const cliPath = san ? "colab" : (s.colab_exe || "colab");
+  const osDesc = isPs ? "Windows 本机工作区" : "本机工作区";
+  const shellTitle = isPs ? "PowerShell" : "Bash";
+
+  const accBlocks = accs.map((a, idx) => {
+    const n = idx + 1;
+    const label = a.short_name || `账号${n}`;
+    if (a.auth_type === "oauth2") {
+      const cfgFlag = (!san && a.config_path) ? ` --config '${a.config_path}'` : "";
+      const execCmd = isPs
+        ? `@' ... '@ | colab --auth=oauth2${cfgFlag} exec -s <会话名> --timeout 45`
+        : `colab --auth=oauth2${cfgFlag} exec -s <会话名> --timeout 45 << 'EOF'\n...\nEOF`;
+      return [
+        `${n}. **${label}（OAuth2 主号）**：`,
+        `   - 查会话 / 查额度：\`colab --auth=oauth2${cfgFlag} sessions\` / \`colab --auth=oauth2${cfgFlag} usage\``,
+        `   - 上传 / 下载：\`colab --auth=oauth2${cfgFlag} upload -s <会话名> <本地路径> <远程路径>\` / \`colab --auth=oauth2${cfgFlag} download -s <会话名> <远程路径> <本地路径>\``,
+        `   - 执行远程 Python：\`${execCmd}\``,
+        `   - 释放算力：\`colab --auth=oauth2${cfgFlag} stop -s <会话名>\``,
+      ].join("\n");
+    }
+    const adcPath = san ? `~/.config/colab-cli/account${n}_adc.json` : (a.adc_path || `<账号${n} ADC 凭据 JSON 路径>`);
+    const cfgPath = san ? `~/.config/colab-cli/sessions_account${n}.json` : (a.config_path || `<账号${n} 会话 JSON 路径>`);
+    if (isPs) {
+      return [
+        `${n}. **${label}（ADC 凭据）**：`,
+        `   - 先设置环境变量：`,
+        `     \`$env:GOOGLE_APPLICATION_CREDENTIALS = '${adcPath}'\``,
+        `     \`$cfg${n} = '${cfgPath}'\``,
+        `   - 所有命令加前缀：\`colab --auth=adc --config $cfg${n} <sessions|usage|upload|download|exec|stop> ...\``,
+      ].join("\n");
+    }
+    return [
+      `${n}. **${label}（ADC 凭据）**：`,
+      `   - 先设置环境变量：`,
+      `     \`export GOOGLE_APPLICATION_CREDENTIALS='${adcPath}'\``,
+      `     \`CFG${n}='${cfgPath}'\``,
+      `   - 所有命令加前缀：\`colab --auth=adc --config "$CFG${n}" <sessions|usage|upload|download|exec|stop> ...\``,
+    ].join("\n");
+  });
+
+  const onlineNote = (!san && allSess.length)
+    ? `\n> 当前在线会话：${allSess.map((x) => `${x.account_short} · ${x.name} (${x.hardware})`).join("；")}`
+    : "";
+
+  const execHint = isPs
+    ? "`colab exec -s <会话名>` 通过 PowerShell 单引号 here-string（`@' ... '@`）传入 Python 代码，避免 PowerShell 误展开变量。"
+    : "`colab exec -s <会话名>` 通过单引号 heredoc（`<< 'EOF'`）传入 Python 代码，避免 Shell 误展开变量。";
+
+  return [
+    `你现在在我的 ${osDesc}中协助我完成实验代码编写与 Google Colab Pro 远程 GPU/TPU 训练。请严格遵守以下连接配置和协作流程：`,
+    ``,
+    `## 一、${accs.length} 个 Colab Pro 账号的本机 CLI 连接方式（${shellTitle}）`,
+    ``,
+    `本机已配置好 \`colab\` CLI（\`${cliPath}\`），共 ${accs.length} 个启用账号：`,
+    ``,
+    accBlocks.join("\n\n"),
+    ``,
+    `> 桌面监控看板本地 HTTP 服务：\`${serverUrl}\`。看板会自动读取远端 \`/content/task_progress.json\` 展示任务与 Epoch 实时进度，自动扫描 \`/content\`（最多 6 层，自动跳过 \`data\`/\`datasets\`/\`weights\`/\`.git\`/\`drive\`）及 \`/tmp\` 下的 \`.log\` / \`.out\` 日志文件，以及 \`outputs/\`、\`results/\`、\`zips/\` 下的最新产物。${onlineNote}`,
+    ``,
+    `## 二、严格协作流程（务必遵守）`,
+    ``,
+    `1. **先本地写代码与验证，绝不自动申请显卡**：`,
+    `   - 严禁私自调用 \`colab new\` 申请 GPU/TPU。`,
+    `   - 先在本地完成全部代码编写、配置核对、语法编译（\`py_compile\`）以及 CPU 单元测试 / \`--dry-run\` 验证。`,
+    `2. **代码就绪后通知我申请算力**：`,
+    `   - 全部本地检查通过后，暂停并明确告诉我：代码已就绪、建议申请什么规格的显卡/TPU（例如 A100 / PRO 6000(G4) / H100 / L4 / T4 / TPU v6e）以及大致耗时。`,
+    `   - 等我通过桌面看板抢到卡（单账号或聚合竞速）、明确告诉你「账号 X 抢到 XX 卡了（会话名可选）」之后，再执行 \`sessions\` 确认在线会话并直接连接上机。`,
+    `3. **远程执行、日志落盘与任务进度上报规范**：`,
+    `   - ${execHint}`,
+    `   - **严禁在 Jupyter 内核里前台同步阻塞跑长时间训练**（不要直接 \`subprocess.run(...)\` 跑训练），否则会占死默认内核导致后续 \`colab exec\` 排队超时。`,
+    `   - **所有长时间训练/评测必须脱离内核后台启动，且强制无缓冲落盘到 \`/content/\` 下的 \`.log\` 文件**：`,
+    `     - 统一加上 \`python3 -u\`（或 \`PYTHONUNBUFFERED=1\`），并将 \`stdout\` 和 \`stderr\` 同时重定向到 \`/content/<任务名>.log\`，推荐启动模板：`,
+    "     ```python",
+    `     import os, subprocess`,
+    `     log_path = "/content/<任务名>.log"`,
+    `     env = {**os.environ, "PYTHONUNBUFFERED": "1"}`,
+    `     with open(log_path, "ab") as f:`,
+    `         p = subprocess.Popen(`,
+    `             ["python3", "-u", "/content/<项目>/<脚本>.py", "..."],`,
+    `             stdin=subprocess.DEVNULL,`,
+    `             stdout=f,`,
+    `             stderr=subprocess.STDOUT,`,
+    `             env=env,`,
+    `             start_new_session=True,`,
+    `         )`,
+    `     print(f"STARTED PID={p.pid} LOG={log_path}")`,
+    "     ```",
+    `     - 或使用 shell 方式：\`nohup env PYTHONUNBUFFERED=1 python3 -u ... > /content/<任务名>.log 2>&1 < /dev/null &\`。`,
+    `   - **必须实时维护进度文件 \`/content/task_progress.json\` 供看板展示**：`,
+    `     - 在训练/调度脚本中，每次任务开始、每个 Epoch 结束、每个任务完成时，使用「写临时文件 + \`os.replace\`」原子更新 \`/content/task_progress.json\`（多进程并发时加 \`fcntl.flock\` 文件锁或由主调度进程统一更新），格式如下：`,
+    "     ```json",
+    `     {`,
+    `       "suite_name": "实验套件名称",`,
+    `       "total_tasks": 12,`,
+    `       "completed_tasks": 3,`,
+    `       "running": [`,
+    `         {`,
+    `           "name": "variantA_seed1",`,
+    `           "epoch": 14,`,
+    `           "total_epochs": 30,`,
+    `           "metric": "val_auc=0.9312",`,
+    `           "note": "loss=0.142"`,
+    `         }`,
+    `       ],`,
+    `       "completed": [`,
+    `         {"name": "baseline_seed1", "metric": "test_auc=0.9250", "finished_at": "16:12:05"}`,
+    `       ],`,
+    `       "updated_at": "2026-11-29 16:20:30"`,
+    `     }`,
+    "     ```",
+    `     - 参考原子写入函数：`,
+    "     ```python",
+    `     import json, os, time`,
+    `     def write_task_progress(data, path="/content/task_progress.json"):`,
+    `         data["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")`,
+    `         tmp = path + ".tmp"`,
+    `         with open(tmp, "w", encoding="utf-8") as f:`,
+    `             json.dump(data, f, ensure_ascii=False, indent=2)`,
+    `         os.replace(tmp, path)`,
+    "     ```",
+    `   - **启动后必须立即向我汇报**：后台进程 \`PID\`、远端日志文件完整路径（\`/content/<任务名>.log\`）、进度文件路径（\`/content/task_progress.json\`）以及结果输出目录；之后配合定时巡检读取日志尾部和 \`nvidia-smi\` 查看进度。`,
+    `   - 断点续跑优先：每完成关键阶段及时打包（建议放到 \`/content/zips/\` 或 \`/content/outputs/\`）拉回本地存档并校验文件完整性。`,
+    `4. **跑完立刻拉回结果并释放算力**：`,
+    `   - 全部训练结束并把结果文件拉回本地校验完整后，**立即**执行 \`colab ... stop -s <会话名>\` 释放算力，并用 \`sessions\` 和 \`usage\` 确认在线会话为 \`0\`、计费速率为 \`0.00/hr\`，最后清理临时打包文件并向我汇报结果与余额。`,
+    ``,
+    `收到请简短确认，然后等我交代本次具体任务。`,
+  ].join("\n");
+}
+
+function renderAiPromptPanel(st, forceRebuild = false) {
+  const box = document.getElementById("aiPromptBox");
+  if (!box) return;
+  const s = (st && st.settings) || {};
+  const enabledAccs = (s.accounts || []).filter((a) => a.enabled !== false);
+  const allSess = (st && st.all_sessions) || [];
+
+  const badge = document.getElementById("promptSyncBadge");
+  if (badge) {
+    badge.textContent = promptSanitize
+      ? `脱敏分享版 · ${enabledAccs.length} 个账号`
+      : `已同步本机 ${enabledAccs.length} 个启用账号`;
+  }
+  const srvEl = document.getElementById("promptServerUrl");
+  if (srvEl && st && st.server_url) srvEl.textContent = `${st.server_url.replace(/\/+$/, "")}/`;
+  const onEl = document.getElementById("promptOnlineSess");
+  if (onEl) {
+    onEl.textContent = allSess.length
+      ? `${allSess.length} 个会话 (${allSess.map((x) => `${x.account_short}·${x.hardware}`).join(", ")})`
+      : "0 个会话";
+  }
+
+  const sig = JSON.stringify({
+    sh: promptShell,
+    san: promptSanitize,
+    exe: s.colab_exe,
+    accs: enabledAccs.map((a) => [a.id, a.short_name, a.auth_type, a.adc_path, a.config_path]),
+    sess: allSess.map((x) => x.key),
+    srv: st && st.server_url,
+  });
+  if (forceRebuild || (!promptDirty && sig !== lastPromptAutoSig)) {
+    lastPromptAutoSig = sig;
+    promptDirty = false;
+    box.value = buildAiPromptText(st);
+  }
+}
+
+async function copyAiPromptText() {
+  const box = document.getElementById("aiPromptBox");
+  const btn = document.getElementById("btnPromptCopy");
+  if (!box) return;
+  const text = box.value || "";
+  let ok = false;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    }
+  } catch (e) {}
+  if (!ok) {
+    try {
+      box.focus();
+      box.select();
+      ok = document.execCommand("copy");
+      box.setSelectionRange(0, 0);
+    } catch (e) {}
+  }
+  if (ok) {
+    showToast("已复制完整 AI 协作提示词到剪贴板");
+    if (btn) {
+      btn.classList.add("copied");
+      btn.textContent = "✓ 已复制到剪贴板！";
+      if (copyBtnTimer) clearTimeout(copyBtnTimer);
+      copyBtnTimer = setTimeout(() => {
+        btn.classList.remove("copied");
+        btn.textContent = "📋 一键复制完整提示词";
+      }, 2000);
+    }
+  } else {
+    showToast("自动复制失败，请在文本框中按 Ctrl+A / Ctrl+C 复制");
+  }
 }
 
 async function pollNow() {
@@ -5787,6 +6072,32 @@ document.getElementById("btnQuickVoice").onclick = async () => {
 };
 document.getElementById("logSelect").onchange = (e) => {
   apiPost("/api/set_log_path", { log_path: e.target.value }).then(pollNow);
+};
+
+// AI Prompt tab bindings
+document.querySelectorAll("#promptShellSeg .seg-btn").forEach((btn) => {
+  btn.onclick = () => {
+    promptShell = btn.dataset.shell || "powershell";
+    document.querySelectorAll("#promptShellSeg .seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.shell === promptShell);
+    });
+    promptDirty = false;
+    if (latestState) renderAiPromptPanel(latestState, true);
+  };
+});
+document.getElementById("chkPromptSanitize").onchange = (e) => {
+  promptSanitize = Boolean(e.target.checked);
+  promptDirty = false;
+  if (latestState) renderAiPromptPanel(latestState, true);
+};
+document.getElementById("btnPromptReset").onclick = () => {
+  promptDirty = false;
+  if (latestState) renderAiPromptPanel(latestState, true);
+  showToast("已根据最新本机配置重新生成提示词");
+};
+document.getElementById("btnPromptCopy").onclick = copyAiPromptText;
+document.getElementById("aiPromptBox").oninput = () => {
+  promptDirty = true;
 };
 
 // Requester form bindings
