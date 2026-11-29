@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Colab Pro Multi-Account & Multi-GPU Real-Time Dashboard — White Liquid Glass v4.7.
+"""Colab Pro Multi-Account & Multi-GPU Real-Time Dashboard — White Liquid Glass v4.8.
 
 Features:
   - Dynamic 1–5 Colab Pro accounts management (OAuth2 / ADC, add/edit/enable/remove)
@@ -44,7 +44,7 @@ from pathlib import Path
 import webview
 
 APP_TITLE = "Colab Pro 算力监控看板"
-APP_VERSION = "4.7"
+APP_VERSION = "4.8"
 WINDOW_TITLE = f"{APP_TITLE} · {APP_VERSION}"
 MUTEX_NAME = "Local\\ColabProMonitorDashboard_SingleInstance_v2"
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
@@ -225,16 +225,84 @@ def _read_procs():
     return procs[:25]
 
 def _read_logs(requested_log):
-    candidates = sorted(
-        [p for p in glob.glob("/content/*.log") + glob.glob("/content/*/*.log") + glob.glob("/content/*/*/*.log") if os.path.isfile(p)],
-        key=lambda p: os.path.getmtime(p),
-        reverse=True,
-    )[:15]
+    skip_dirs = {
+        ".git", ".config", ".cache", ".ipynb_checkpoints", "__pycache__",
+        "node_modules", "sample_data", "data", "datasets", "dataset",
+        "weights", "checkpoints", "venv", ".venv", "drive",
+    }
+    artifact_dir_hints = ("/outputs/", "/results/", "/zips/", "/exports/", "/artifacts/")
+    noise_names = {"manifest.json", "package.json", "package-lock.json", "tsconfig.json"}
+
+    log_hits = []
+    recent_files = []
+    visited_dirs = 0
+    base_dir = "/content"
+
+    if os.path.isdir(base_dir):
+        for root, dirs, files in os.walk(base_dir):
+            visited_dirs += 1
+            rel_root = os.path.relpath(root, base_dir)
+            depth = 0 if rel_root == "." else rel_root.count(os.sep) + 1
+            if depth >= 6 or visited_dirs > 400:
+                dirs[:] = []
+            else:
+                dirs[:] = [
+                    d for d in dirs
+                    if not d.startswith(".") and d.lower() not in skip_dirs
+                ]
+            norm_root = root.replace("\\", "/") + "/"
+            in_artifact_dir = any(h in norm_root for h in artifact_dir_hints)
+            for fn in files:
+                if fn.startswith(".") or fn.endswith(".flag"):
+                    continue
+                low = fn.lower()
+                fp = os.path.join(root, fn)
+                if low.endswith((".log", ".out")) or low == "nohup.out":
+                    try:
+                        st = os.stat(fp)
+                        log_hits.append((st.st_mtime, fp))
+                    except Exception:
+                        pass
+                elif low.endswith((".zip", ".tar", ".tar.gz", ".tgz")):
+                    try:
+                        st = os.stat(fp)
+                        recent_files.append((st.st_mtime, os.path.relpath(fp, base_dir), round(st.st_size / 1024.0, 1)))
+                    except Exception:
+                        pass
+                elif (in_artifact_dir or depth == 0) and low.endswith((".csv", ".json", ".jsonl")) and low not in noise_names and not low.endswith("_cache.json"):
+                    try:
+                        st = os.stat(fp)
+                        recent_files.append((st.st_mtime, os.path.relpath(fp, base_dir), round(st.st_size / 1024.0, 1)))
+                    except Exception:
+                        pass
+
+    for fp in glob.glob("/tmp/*.log") + glob.glob("/tmp/*.out"):
+        if os.path.isfile(fp):
+            try:
+                st = os.stat(fp)
+                if st.st_size > 0:
+                    log_hits.append((st.st_mtime, fp))
+            except Exception:
+                pass
+
+    log_hits.sort(reverse=True)
+    candidates = [p for _, p in log_hits[:15]]
+    recent_files.sort(reverse=True)
+    zips = [
+        {
+            "name": rel,
+            "size_kb": sz,
+            "mtime": time.strftime("%H:%M:%S", time.localtime(mt)),
+        }
+        for mt, rel, sz in recent_files[:10]
+    ]
+
     req = (requested_log or "").strip()
     if req and req.lower() != "auto" and os.path.isfile(req):
         chosen = req
     else:
         chosen = candidates[0] if candidates else ""
+
     tail_lines = []
     if chosen and os.path.isfile(chosen):
         try:
@@ -246,13 +314,14 @@ def _read_logs(requested_log):
             tail_lines = data.splitlines()[-55:]
         except Exception as e:
             tail_lines = [f"[读取日志失败: {e}]"]
-    recent_files = []
-    for pat in ("/content/zips/*", "/content/*.zip", "/content/outputs/*/*.csv", "/content/outputs/*/*.json"):
-        for fp in glob.glob(pat):
-            if os.path.isfile(fp) and not fp.endswith(".flag"):
-                recent_files.append((os.path.getmtime(fp), os.path.relpath(fp, "/content"), round(os.path.getsize(fp) / 1024.0, 1)))
-    recent_files.sort(reverse=True)
-    zips = [{"name": rel, "size_kb": sz} for _, rel, sz in recent_files[:8]]
+    elif zips:
+        tail_lines = [
+            "[未检测到 .log / .out 训练日志文件]",
+            "提示：若当前训练输出走管道/内核未落盘，建议下次启动时用无缓冲方式重定向到 /content/<任务名>.log",
+            "",
+            "最近产出的结果文件（按时间倒序）：",
+        ] + [f"  {z['mtime']}  {z['name']}  ({z['size_kb']} KB)" for z in zips[:8]]
+
     return {"candidates": ["auto"] + candidates, "chosen": chosen, "tail": tail_lines, "zips": zips}
 
 disk = shutil.disk_usage("/content")
@@ -4637,8 +4706,14 @@ function renderState(st) {
     logSel.innerHTML = cands.map((c) => `<option value="${escapeHtml(c)}" ${c === wantLog ? "selected" : ""}>${escapeHtml(c === "auto" ? "auto (自动最新日志)" : c)}</option>`).join("");
 
     const zips = logs.zips || [];
-    const zStr = zips.length ? zips.slice(0, 4).map((z) => `${z.name}(${Math.round(z.size_kb)}KB)`).join(" · ") : "暂无产物";
-    document.getElementById("artifactsBar").textContent = `日志: ${logs.chosen || "无"}  |  产物: ${zStr}`;
+    const _shortArt = (p) => {
+      const parts = String(p || "").replace(/\\/g, "/").split("/").filter(Boolean);
+      return parts.length > 2 ? parts.slice(-2).join("/") : parts.join("/");
+    };
+    const zStr = zips.length ? zips.slice(0, 4).map((z) => `${_shortArt(z.name)}(${z.size_kb >= 1 ? Math.round(z.size_kb) : z.size_kb}KB)`).join(" · ") : "暂无产物";
+    const artBar = document.getElementById("artifactsBar");
+    artBar.textContent = `日志: ${logs.chosen || "无"}  |  产物: ${zStr}`;
+    artBar.title = zips.length ? zips.map((z) => `${z.mtime || ""} ${z.name} (${z.size_kb}KB)`).join("\n") : "";
 
     const logBox = document.getElementById("logBox");
     const wasBottom = (logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight) < 40;

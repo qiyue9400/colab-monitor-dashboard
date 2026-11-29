@@ -29,7 +29,9 @@
   - 实时显示各账号剩余积分（CU）、实时计费速率（CU/hr）、预计续航、活跃会话列表及全局汇总，支持横向滚动与滚轮切换。
   - 邮箱隐私脱敏展示：实时监控卡片与算力申请界面自动对邮箱脱敏（如 `use***@gmail`），仅在「账号管理与全局设置」弹窗中显示完整邮箱。
 - **GPU / TPU 实时遥测**
+  - 采用独立空闲 Jupyter 内核直连采集（REST + WebSocket），即使主内核正在前台同步执行耗时训练也不会阻塞或超时。
   - 展示远程实例的 GPU 利用率、显存占用、温度、功耗、主机 CPU/内存/磁盘、运行进程及训练日志自动追踪（支持下拉切换监控会话与保留单会话趋势曲线）。
+  - 自动递归扫描 `/content`（自动跳过 `data`/`datasets`/`weights`/`.git`/`drive` 等大目录，最多 6 层）与 `/tmp` 下的 `.log`/`.out` 日志文件及项目 `outputs/`、`results/`、`zips/` 下的最新产物（`.zip`/`.csv`/`.json`/`.jsonl`）；若当前训练未落盘到 `.log`，日志区会提示并展示最近产出的结果文件列表。
 - **标签页式并发抢卡器（GPU + TPU + 高内存）**
   - 固定「🏠 首页」展示全局在线算力、快速释放按钮、并发任务总览与汇总日志；点击「＋ 新建任务」可同时开启多个独立倒计时任务标签页。
   - 支持 `H100 (80G)`、`PRO 6000 / G4 (96G)`、`A100 (40G)`、`L4 (24G)`、`T4 (16G)`、`TPU v6e (32G HBM)`、`TPU v5e (16G HBM)`，并支持 `--high-mem` 高内存开关（对不支持高内存的单规格加速卡自动禁用提示）。
@@ -74,6 +76,66 @@ python build_exe.py
 ```
 
 如果本机装有 `uv`，`build_exe.py` 会自动调用 `uv run --with pywebview --with pyinstaller` 完成打包，产物输出在 `dist/ColabMonitorDashboard.exe`。
+
+## 搭配 AI 编程助手协作提示词模板
+
+如果你配合 Codex / Antigravity / Claude Code 等 AI 编程助手在本地写代码、在 Colab Pro 远程训练，可以把下面这段模板贴给 AI（按你本机的实际路径替换尖括号占位符即可）：
+
+````markdown
+你现在在我的本机工作区中协助我完成实验代码编写与 Google Colab Pro 远程 GPU/TPU 训练。请严格遵守以下连接配置和协作流程：
+
+## 一、多账号 Colab Pro CLI 连接方式
+
+本机已配置好 `colab` CLI（`<你的 colab 可执行文件路径，如 colab>`）：
+
+1. 账号 1（OAuth2 主号）：
+   - 查会话 / 查额度：`colab --auth=oauth2 sessions` / `colab --auth=oauth2 usage`
+   - 上传 / 下载：`colab --auth=oauth2 upload -s <会话名> <本地路径> <远程路径>` / `colab --auth=oauth2 download -s <会话名> <远程路径> <本地路径>`
+   - 执行远程 Python：通过 stdin 传入脚本调用 `colab --auth=oauth2 exec -s <会话名> --timeout 45`
+   - 释放算力：`colab --auth=oauth2 stop -s <会话名>`
+
+2. 账号 2 / 账号 3（ADC 凭据，可按需增删）：
+   - 设置环境变量 `GOOGLE_APPLICATION_CREDENTIALS=<ADC JSON 路径，如 ~/.config/colab-cli/account2_adc.json>`
+   - 指定独立会话文件 `--config <会话配置路径，如 ~/.config/colab-cli/sessions_account2.json>`
+   - 完整命令前缀：`colab --auth=adc --config <会话配置路径> <sessions|usage|upload|download|exec|stop> ...`
+
+> 桌面监控看板本地 HTTP 状态接口默认在 `http://127.0.0.1:17865/`。看板会自动扫描远端 `/content`（最多 6 层，自动跳过 `data`/`datasets`/`weights`/`.git`/`drive`）及 `/tmp` 下的 `.log` / `.out` 日志文件，以及 `outputs/`、`results/`、`zips/` 下的最新产物文件。
+
+## 二、严格协作流程
+
+1. 先本地写代码与验证，绝不自动申请显卡：
+   - 严禁私自调用 `colab new` 申请 GPU/TPU。
+   - 先在本地完成代码编写、配置核对、语法编译（`py_compile`）以及 CPU 单元测试 / `--dry-run` 验证。
+2. 代码就绪后通知我申请算力：
+   - 本地检查通过后暂停并告知：代码已就绪、建议申请的显卡/TPU 规格及预计耗时。
+   - 等我通过监控看板抢到算力并通知你后，再执行 `sessions` 确认在线会话并连接上机。
+3. 远程执行、日志落盘与监控规范：
+   - PowerShell 下通过单引号 here-string（`@' ... '@`）向 `colab exec` 传 Python 代码，避免变量误展开。
+   - 严禁在 Jupyter 内核里前台同步阻塞跑长时间训练（不要直接 `subprocess.run(...)` 跑训练），否则会占死默认内核并导致后续 `colab exec` 排队超时。
+   - 所有长时间训练/评测必须脱离内核后台启动，且强制无缓冲（`python3 -u` / `PYTHONUNBUFFERED=1`）把 `stdout` 和 `stderr` 重定向到 `/content/<任务名>.log`（方便监控看板 `auto` 模式自动捕获并实时滚屏）：
+     ```python
+     import os, subprocess
+     log_path = "/content/<任务名>.log"
+     env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+     with open(log_path, "ab") as f:
+         p = subprocess.Popen(
+             ["python3", "-u", "/content/<项目>/<脚本>.py", "..."],
+             stdin=subprocess.DEVNULL,
+             stdout=f,
+             stderr=subprocess.STDOUT,
+             env=env,
+             start_new_session=True,
+         )
+     print(f"STARTED PID={p.pid} LOG={log_path}")
+     ```
+     或使用 shell 方式：`nohup env PYTHONUNBUFFERED=1 python3 -u ... > /content/<任务名>.log 2>&1 < /dev/null &`。
+   - 启动后必须立即向我汇报：后台进程 `PID`、远端日志文件完整路径（如 `/content/<任务名>.log`）以及产物输出目录；之后配合定时巡检读取该日志尾部和 `nvidia-smi` 查看进度。
+   - 断点续跑优先：每完成关键阶段及时打包（建议放到 `/content/zips/` 或 `/content/outputs/`）拉回本地存档并校验完整性。
+4. 跑完立刻拉回结果并释放算力：
+   - 全部训练结束并把结果拉回本地校验完整后，立即执行 `colab ... stop -s <会话名>` 释放算力，并用 `sessions` 和 `usage` 确认在线会话为 `0`、计费速率为 `0.00/hr`，清理临时打包文件后汇报结果与余额。
+
+收到请简短确认，然后等我交代本次具体任务。
+````
 
 ## 安全说明
 
