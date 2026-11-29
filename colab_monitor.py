@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Colab Pro Multi-Account & Multi-GPU Real-Time Dashboard — White Liquid Glass v4.8.
+"""Colab Pro Multi-Account & Multi-GPU Real-Time Dashboard — White Liquid Glass v4.9.
 
 Features:
   - Dynamic 1–5 Colab Pro accounts management (OAuth2 / ADC, add/edit/enable/remove)
@@ -44,7 +44,7 @@ from pathlib import Path
 import webview
 
 APP_TITLE = "Colab Pro 算力监控看板"
-APP_VERSION = "4.8"
+APP_VERSION = "4.9"
 WINDOW_TITLE = f"{APP_TITLE} · {APP_VERSION}"
 MUTEX_NAME = "Local\\ColabProMonitorDashboard_SingleInstance_v2"
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
@@ -556,10 +556,15 @@ def _account_title(acc: dict) -> str:
     return nm
 
 
+def _default_timestamp_session_name(gpu: str) -> str:
+    g = re.sub(r"[^a-z0-9]+", "", str(gpu or "gpu").lower()) or "gpu"
+    return f"colab_{g}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+
+
 def _sanitize_session_name(name: str, gpu: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", (name or "").strip()).strip("_-")
     if not cleaned:
-        cleaned = f"colab_{gpu.lower()}"
+        cleaned = _default_timestamp_session_name(gpu)
     return cleaned[:48]
 
 
@@ -1937,6 +1942,7 @@ class MultiGpuRequester:
         interval = max(15, min(3600, int(interval_sec or 120)))
         req_mode = "once" if mode == "once" else "loop"
 
+        raw_session_name = (session_name or "").strip()
         with self.backend.lock:
             acc = _find_account(self.backend.cfg, account_id)
             if acc is None:
@@ -1944,7 +1950,10 @@ class MultiGpuRequester:
             if not acc.get("enabled", True):
                 return {"ok": False, "message": f"账号 {acc.get('name')} 已停用，请先在设置中启用"}
             acc_short = str(acc.get("short_name") or account_id)
-            sname = _sanitize_session_name(session_name, f"{account_id}_{gpu_u}")
+            sname = _sanitize_session_name(raw_session_name, gpu_u)
+            live_names = {
+                s.name for s in self.backend.sessions_by_key.values() if s.account_id == account_id
+            }
 
             # Persist last-used defaults
             self.backend.cfg["req_account"] = account_id
@@ -1957,10 +1966,21 @@ class MultiGpuRequester:
             save_settings(self.backend.cfg)
 
         with self._lock:
-            # Prevent duplicate active task with exact same (account_id, session_name)
-            for t in self._tasks.values():
-                st = t.snapshot()
-                if st["active"] and st["account_id"] == account_id and st["session_name"] == sname:
+            active_names = {
+                t.snapshot()["session_name"]
+                for t in self._tasks.values()
+                if t.snapshot()["active"] and t.snapshot()["account_id"] == account_id
+            }
+            used_names = active_names | live_names
+            is_auto_ts = (not raw_session_name) or bool(re.search(r"_\d{8}_\d{6}$", sname))
+            if sname in used_names:
+                if is_auto_ts:
+                    base = sname[:44]
+                    idx = 2
+                    while f"{base}_{idx}" in used_names:
+                        idx += 1
+                    sname = f"{base}_{idx}"
+                elif sname in active_names:
                     return {"ok": False, "message": f"{acc_short} 已有一个同名会话 {sname} 正在申请中，请换个会话名"}
             tid = uuid.uuid4().hex[:8]
             task = GpuRequestTask(
@@ -2665,7 +2685,7 @@ def start_local_server(backend: MonitorBackend) -> tuple[ThreadedHTTPServer, int
                         account_id=str(data.get("account_id", "acc1")),
                         gpu=str(data.get("gpu", "A100")),
                         interval_sec=int(data.get("interval_sec", 120)),
-                        session_name=str(data.get("session_name", "colab_a100")),
+                        session_name=str(data.get("session_name", "")),
                         mode=str(data.get("mode", "loop")),
                         high_mem=bool(data.get("high_mem", False)),
                     )
@@ -3613,8 +3633,11 @@ HTML_UI = r"""<!DOCTYPE html>
 
           <div class="choice-grid cols-2">
             <div class="field-block">
-              <div class="field-label"><span>4. 会话名称（多卡请区分名称）</span></div>
-              <input id="inReqSession" class="glass-input" type="text" value="colab_a100" placeholder="例如 job_acc2_a100" />
+              <div class="field-label"><span>4. 会话名称（精确到秒自动生成，可手动改）</span></div>
+              <div class="form-row">
+                <input id="inReqSession" class="glass-input" type="text" value="" placeholder="留空按秒生成，如 colab_a100_20261129_160215" />
+                <button type="button" id="btnGenSessionName" class="pill-btn xs" title="按当前时间（精确到秒）重新生成会话名">🕒 时间名</button>
+              </div>
             </div>
             <div class="field-block">
               <div class="field-label"><span>5. 申请模式</span></div>
@@ -4067,8 +4090,32 @@ function jumpToGpuMonitor(key) {
   });
 }
 
+let reqSessionAuto = true;
+
+function makeTimestampSessionName(gpu) {
+  const g = String(gpu || formReqGpu || "a100").toLowerCase().replace(/[^a-z0-9]+/g, "") || "gpu";
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  const ts = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+  return `colab_${g}_${ts}`;
+}
+
+function refreshAutoSessionName(force = false) {
+  const el = document.getElementById("inReqSession");
+  if (!el) return;
+  if (force || reqSessionAuto || !el.value.trim()) {
+    reqSessionAuto = true;
+    el.value = makeTimestampSessionName(formReqGpu);
+    const td = document.getElementById("tdSession");
+    if (td && activeReqTab === "new") td.textContent = el.value;
+  }
+}
+
 function selectReqTab(tabId) {
   activeReqTab = tabId || "home";
+  if (activeReqTab === "new") {
+    refreshAutoSessionName(true);
+  }
   if (latestState) {
     if (activeReqTab !== "home" && activeReqTab !== "new") {
       const t = ((latestState.requester && latestState.requester.tasks) || []).find((x) => x.task_id === activeReqTab);
@@ -4246,7 +4293,7 @@ function renderRequesterAndAlerts(st) {
     const hmChk = document.getElementById("chkReqHighMem");
     if (hmChk) hmChk.checked = Boolean(s.req_high_mem);
     document.getElementById("inReqInterval").value = s.req_interval_sec || 120;
-    document.getElementById("inReqSession").value = s.req_session_name || "colab_a100";
+    refreshAutoSessionName(true);
     document.getElementById("selReqMode").value = s.req_mode || "loop";
   }
   if (accList.length && !accList.some((a) => a.id === formReqAcc)) {
@@ -4917,8 +4964,21 @@ document.getElementById("logSelect").onchange = (e) => {
 
 // Requester form bindings
 document.querySelectorAll("#reqGpuChoices .choice-tile").forEach((btn) => {
-  btn.onclick = () => { formReqGpu = btn.dataset.gpu; syncReqChoiceUI(); };
+  btn.onclick = () => {
+    formReqGpu = btn.dataset.gpu;
+    if (reqSessionAuto) refreshAutoSessionName(true);
+    syncReqChoiceUI();
+  };
 });
+document.getElementById("inReqSession").oninput = (e) => {
+  const v = e.target.value.trim();
+  reqSessionAuto = !v;
+  const td = document.getElementById("tdSession");
+  if (td && activeReqTab === "new") td.textContent = v || "--";
+};
+document.getElementById("btnGenSessionName").onclick = () => {
+  refreshAutoSessionName(true);
+};
 document.querySelectorAll("#reqIntervalSeg .seg-btn").forEach((btn) => {
   btn.onclick = () => { document.getElementById("inReqInterval").value = btn.dataset.sec; syncReqChoiceUI(); };
 });
@@ -4941,6 +5001,7 @@ document.getElementById("btnReqAdd").onclick = async () => {
     mode: document.getElementById("selReqMode").value,
   });
   if (res && res.ok) {
+    reqSessionAuto = true;
     activeReqTab = res.task_id;
     showToast(`已创建标签并启动抢卡 (${res.session_name})`);
   } else {
