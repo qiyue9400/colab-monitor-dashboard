@@ -8,23 +8,23 @@
 
 ### 1. 实时监控（多账号额度 + GPU 遥测 + 任务/Epoch 进度 + 训练日志）
 
-![实时监控](docs/images/live_monitor.png)
+![实时监控](docs/images/live_monitor.png?v=5.2)
 
 ### 2. 显卡申请首页（在线算力快速释放 + 并发/聚合抢卡总览 + 语音提醒）
 
-![显卡申请首页](docs/images/gpu_requester_home.png)
+![显卡申请首页](docs/images/gpu_requester_home.png?v=5.2)
 
 ### 3. 并发抢卡任务（GPU / PRO 6000 / TPU / 秒级会话名 / 多账号聚合竞速）
 
-![并发抢卡任务](docs/images/gpu_requester_task.png)
+![并发抢卡任务](docs/images/gpu_requester_task.png?v=5.2)
 
 ### 4. 历史账单（累计消耗统计 + 按硬件分布 + 账单导出）
 
-![历史账单](docs/images/usage_history.png)
+![历史账单](docs/images/usage_history.png?v=5.2)
 
 ### 5. AI 提示词（自动同步本机多账号 CLI + 日志与进度规范 + 一键复制）
 
-![AI 提示词](docs/images/ai_prompt.png)
+![AI 提示词](docs/images/ai_prompt.png?v=5.2)
 
 ## 主要功能
 
