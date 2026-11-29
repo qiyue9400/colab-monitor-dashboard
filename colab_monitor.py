@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Colab Pro Multi-Account & Multi-GPU Real-Time Dashboard — White Liquid Glass v5.0.
+"""Colab Pro Multi-Account & Multi-GPU Real-Time Dashboard — White Liquid Glass v5.1.
 
 Features:
   - Dynamic 1–5 Colab Pro accounts management (OAuth2 / ADC, add/edit/enable/remove)
@@ -45,7 +45,7 @@ from pathlib import Path
 import webview
 
 APP_TITLE = "Colab Pro 算力监控看板"
-APP_VERSION = "5.0"
+APP_VERSION = "5.1"
 WINDOW_TITLE = f"{APP_TITLE} · {APP_VERSION}"
 MUTEX_NAME = "Local\\ColabProMonitorDashboard_SingleInstance_v2"
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
@@ -164,66 +164,106 @@ def _read_gpu():
     except Exception as e:
         return {"error": str(e)}
 
-def _read_procs():
-    gpu_mem = {}
-    try:
-        out = subprocess.check_output(
-            ["nvidia-smi", "--query-compute-apps=pid,used_gpu_memory", "--format=csv,noheader,nounits"],
-            stderr=subprocess.DEVNULL, text=True, timeout=6
-        ).strip()
-        for line in out.splitlines():
-            if not line.strip():
-                continue
-            parts = [p.strip() for p in line.split(",")]
-            if len(parts) >= 2:
-                try:
-                    gpu_mem[int(parts[0])] = int(float(parts[1]))
-                except Exception:
-                    pass
-    except Exception:
-        pass
+def _read_progress():
+    default_path = "/content/task_progress.json"
+    chosen = ""
+    if os.path.isfile(default_path):
+        chosen = default_path
+    else:
+        cands = [
+            p for p in glob.glob("/content/*/task_progress.json") + glob.glob("/content/*/*/task_progress.json")
+            if os.path.isfile(p)
+        ]
+        if cands:
+            cands.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+            chosen = cands[0]
 
-    procs = []
+    if not chosen:
+        return {"found": False, "path": default_path}
+
     try:
-        out = subprocess.check_output(
-            ["ps", "-eo", "pid,pcpu,pmem,etime,args", "--no-headers"],
-            stderr=subprocess.DEVNULL, text=True, timeout=6
-        )
-        for line in out.splitlines():
-            s = line.strip()
-            if not s:
-                continue
-            parts = s.split(None, 4)
-            if len(parts) < 5:
-                continue
-            try:
-                pid = int(parts[0])
-                pcpu = float(parts[1])
-                pmem = float(parts[2])
-            except Exception:
-                continue
-            etime = parts[3]
-            cmd = parts[4]
-            gmem = gpu_mem.get(pid, 0)
-            low = cmd.lower()
-            is_interesting = (
-                gmem > 0
-                or ("python" in low and "ipykernel" not in low and "jupyter" not in low and "telemetry" not in low)
-                or pcpu >= 10.0
-            )
-            if is_interesting:
-                procs.append({
-                    "pid": pid,
-                    "gpu_mib": gmem,
-                    "cpu_pct": pcpu,
-                    "mem_pct": pmem,
-                    "etime": etime,
-                    "cmd": cmd[:260],
-                })
+        st = os.stat(chosen)
+        mtime_str = time.strftime("%H:%M:%S", time.localtime(st.st_mtime))
     except Exception:
+        mtime_str = ""
+
+    try:
+        with open(chosen, "r", encoding="utf-8", errors="replace") as f:
+            raw = json.load(f)
+    except Exception as e:
+        return {"found": True, "path": chosen, "file_mtime": mtime_str, "error": f"进度文件读取/解析失败: {e}"}
+
+    if not isinstance(raw, dict):
+        return {"found": True, "path": chosen, "file_mtime": mtime_str, "error": "进度文件根对象必须是 JSON dict"}
+
+    def _to_int(v):
+        if v is None or v == "":
+            return None
+        try:
+            return int(float(v))
+        except Exception:
+            return None
+
+    running = []
+    raw_run = raw.get("running")
+    if isinstance(raw_run, dict):
+        raw_run = [raw_run]
+    elif isinstance(raw_run, list):
         pass
-    procs.sort(key=lambda r: (r["gpu_mib"], r["cpu_pct"]), reverse=True)
-    return procs[:25]
+    elif raw.get("current_task") or raw.get("task_name"):
+        raw_run = [{
+            "name": raw.get("current_task") or raw.get("task_name"),
+            "epoch": raw.get("epoch") if raw.get("epoch") is not None else raw.get("current_epoch"),
+            "total_epochs": raw.get("total_epochs") if raw.get("total_epochs") is not None else raw.get("epochs"),
+            "metric": raw.get("metric") or "",
+            "note": raw.get("note") or "",
+        }]
+    else:
+        raw_run = []
+
+    for it in raw_run[:20]:
+        if isinstance(it, str):
+            running.append({"name": it[:120], "epoch": None, "total_epochs": None, "metric": "", "note": ""})
+        elif isinstance(it, dict):
+            nm = str(it.get("name") or it.get("task") or it.get("task_name") or "未命名任务")[:120]
+            ep = _to_int(it.get("epoch") if it.get("epoch") is not None else it.get("current_epoch"))
+            tot_ep = _to_int(it.get("total_epochs") if it.get("total_epochs") is not None else it.get("epochs"))
+            metric = str(it.get("metric") or it.get("metrics") or "")[:120]
+            note = str(it.get("note") or it.get("status") or "")[:120]
+            running.append({"name": nm, "epoch": ep, "total_epochs": tot_ep, "metric": metric, "note": note})
+
+    completed = []
+    raw_done = raw.get("completed")
+    if raw_done is None:
+        raw_done = raw.get("completed_list") if raw.get("completed_list") is not None else raw.get("done")
+    if isinstance(raw_done, list):
+        for it in raw_done[:100]:
+            if isinstance(it, str):
+                completed.append({"name": it[:120], "metric": "", "finished_at": ""})
+            elif isinstance(it, dict):
+                nm = str(it.get("name") or it.get("task") or it.get("task_name") or "已完成任务")[:120]
+                metric = str(it.get("metric") or it.get("metrics") or "")[:120]
+                fin = str(it.get("finished_at") or it.get("time") or "")[:32]
+                completed.append({"name": nm, "metric": metric, "finished_at": fin})
+
+    comp_cnt = _to_int(raw.get("completed_tasks"))
+    if comp_cnt is None:
+        comp_cnt = len(completed)
+    tot_cnt = _to_int(raw.get("total_tasks"))
+    if tot_cnt is None:
+        tot_cnt = max(comp_cnt + len(running), comp_cnt)
+
+    return {
+        "found": True,
+        "path": chosen,
+        "suite_name": str(raw.get("suite_name") or raw.get("title") or raw.get("experiment") or "")[:100],
+        "total_tasks": max(0, tot_cnt),
+        "completed_tasks": max(0, comp_cnt),
+        "running": running,
+        "completed": completed,
+        "updated_at": str(raw.get("updated_at") or "")[:32],
+        "file_mtime": mtime_str,
+    }
 
 def _read_logs(requested_log):
     skip_dirs = {
@@ -349,7 +389,7 @@ payload = {
         "loadavg": [round(load1, 2), round(load5, 2), round(load15, 2)],
         "uptime_sec": int(uptime_s),
     },
-    "procs": _read_procs(),
+    "progress": _read_progress(),
     "logs": _read_logs(__LOG_PATH__),
 }
 print("__TELEMETRY_JSON__" + json.dumps(payload, ensure_ascii=False), flush=True)
@@ -3716,6 +3756,68 @@ HTML_UI = r"""<!DOCTYPE html>
   .agg-acc-sub { font-size: 10.5px; font-family: var(--font-mono); color: var(--text-3); font-weight: 500; }
   .agg-acc-chip.checked .agg-acc-sub { color: var(--ios-blue); }
 
+  /* Real-time Training Task Progress Panel (replaces process table) */
+  .tp-body { display: flex; flex-direction: column; gap: 10px; min-height: 0; overflow-y: auto; flex: 1; padding-right: 2px; }
+  .tp-overall {
+    background: var(--glass-sub); border: 1px solid var(--divider);
+    border-radius: 13px; padding: 9px 12px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .tp-overall-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
+  .tp-overall-stat { font-weight: 700; color: var(--text-1); }
+  .tp-overall-meta { font-size: 11px; color: var(--text-3); font-family: var(--font-mono); }
+  .tp-bar-track {
+    height: 7px; border-radius: 999px; background: rgba(15, 23, 42, 0.08); overflow: hidden;
+  }
+  .tp-bar-fill {
+    height: 100%; border-radius: 999px;
+    background: linear-gradient(90deg, var(--ios-blue), var(--ios-indigo));
+    transition: width 0.35s ease;
+  }
+  .tp-bar-fill.done { background: linear-gradient(90deg, #16A34A, #22C55E); }
+  .tp-sec-head {
+    font-size: 11.5px; font-weight: 700; color: var(--text-2);
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  }
+  .tp-run-list { display: flex; flex-direction: column; gap: 7px; }
+  .tp-run-item {
+    background: rgba(255, 255, 255, 0.84); border: 1px solid rgba(0, 122, 255, 0.18);
+    border-radius: 12px; padding: 8px 11px; display: flex; flex-direction: column; gap: 5px;
+  }
+  .tp-run-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .tp-run-name {
+    display: inline-flex; align-items: center; gap: 6px; min-width: 0;
+    font-size: 12.5px; font-weight: 700; color: var(--text-1);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .tp-epoch-pill {
+    flex: none; font-family: var(--font-mono); font-size: 11.5px; font-weight: 800;
+    color: var(--ios-blue); background: rgba(0, 122, 255, 0.10);
+    padding: 2px 8px; border-radius: 999px;
+  }
+  .tp-run-sub {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 11px; color: var(--text-3); font-family: var(--font-mono);
+  }
+  .tp-ep-track { height: 5px; border-radius: 999px; background: rgba(0, 122, 255, 0.12); overflow: hidden; }
+  .tp-ep-fill { height: 100%; border-radius: 999px; background: var(--ios-blue); transition: width 0.3s ease; }
+  .tp-done-list {
+    display: flex; flex-wrap: wrap; gap: 6px; max-height: 120px; overflow-y: auto;
+    padding: 2px 0;
+  }
+  .tp-done-chip {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 4px 9px; border-radius: 10px;
+    background: rgba(22, 163, 74, 0.08); border: 1px solid rgba(22, 163, 74, 0.22);
+    font-size: 11.5px; font-weight: 600; color: #15803D; max-width: 100%;
+  }
+  .tp-done-chip .tp-done-nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 200px; }
+  .tp-done-chip .tp-done-meta { font-size: 10.5px; font-family: var(--font-mono); color: var(--text-3); font-weight: 500; }
+  .tp-empty {
+    text-align: center; color: var(--text-3); font-size: 12px;
+    padding: 22px 12px; background: var(--glass-sub); border-radius: 13px; border: 1px dashed var(--divider);
+    line-height: 1.6;
+  }
+
   .interval-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .interval-custom { width: 86px; flex: none; text-align: center; font-family: var(--font-mono); font-weight: 700; }
 
@@ -4024,25 +4126,11 @@ HTML_UI = r"""<!DOCTYPE html>
       <section class="row-bottom">
         <article class="glass panel-card">
           <div class="card-head">
-            <span class="card-title">远端 GPU 与训练作业进程</span>
-            <span id="procCountBadge" class="badge">0 个进程</span>
+            <span id="progCardTitle" class="card-title">训练任务实时进度</span>
+            <span id="progCountBadge" class="badge">任务 0/0</span>
           </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>PID</th>
-                  <th>显存 (MiB)</th>
-                  <th>CPU%</th>
-                  <th>MEM%</th>
-                  <th>已运行</th>
-                  <th>作业命令</th>
-                </tr>
-              </thead>
-              <tbody id="procBody">
-                <tr><td colspan="6" style="text-align:center;color:var(--text-3);padding:24px">当前无活跃 GPU 会话</td></tr>
-              </tbody>
-            </table>
+          <div id="taskProgressBody" class="tp-body">
+            <div class="tp-empty">当前无活跃 GPU 会话</div>
           </div>
         </article>
 
@@ -5404,21 +5492,79 @@ function renderState(st) {
     document.getElementById("legPower").textContent = `${pw.toFixed(1)}W`;
     document.getElementById("legTemp").textContent = `${tc.toFixed(0)}°C`;
 
-    const procs = tel.procs || [];
-    const gpuCnt = procs.filter((p) => p.gpu_mib > 0).length;
-    document.getElementById("procCountBadge").textContent = `${procs.length} 进程 · ${gpuCnt} GPU`;
-    const tbody = document.getElementById("procBody");
-    tbody.innerHTML = procs.length
-      ? procs.map((p) => `
-        <tr>
-          <td>${p.pid}</td>
-          <td>${p.gpu_mib > 0 ? `<span class="vram-tag">${p.gpu_mib.toLocaleString()}</span>` : "-"}</td>
-          <td>${Number(p.cpu_pct).toFixed(1)}</td>
-          <td>${Number(p.mem_pct).toFixed(1)}</td>
-          <td>${escapeHtml(p.etime)}</td>
-          <td class="td-cmd" title="${escapeHtml(p.cmd)}">${escapeHtml(p.cmd)}</td>
-        </tr>`).join("")
-      : '<tr><td colspan="6" style="text-align:center;color:var(--text-3);padding:20px">当前无活跃训练作业进程</td></tr>';
+    const prog = tel.progress || { found: false, path: "/content/task_progress.json" };
+    const titleEl = document.getElementById("progCardTitle");
+    const badgeEl = document.getElementById("progCountBadge");
+    const bodyEl = document.getElementById("taskProgressBody");
+    if (prog.found && !prog.error) {
+      const tot = Number(prog.total_tasks || 0);
+      const done = Number(prog.completed_tasks || 0);
+      const running = Array.isArray(prog.running) ? prog.running : [];
+      const completed = Array.isArray(prog.completed) ? prog.completed : [];
+      const allDone = tot > 0 && done >= tot && running.length === 0;
+      const pct = tot > 0 ? Math.min(100, Math.round((100 * done) / tot)) : 0;
+
+      titleEl.textContent = prog.suite_name ? `训练任务进度 · ${prog.suite_name}` : "训练任务实时进度";
+      badgeEl.textContent = allDone ? `✓ 任务 ${done}/${tot}` : `任务 ${done}/${tot}`;
+      badgeEl.className = allDone ? "badge ok" : (running.length > 0 ? "badge blue" : "badge");
+
+      const updTxt = prog.updated_at || prog.file_mtime || "";
+      let html = `
+        <div class="tp-overall">
+          <div class="tp-overall-top">
+            <span class="tp-overall-stat">已完成 ${done} / ${tot} · 正在运行 ${running.length} 个</span>
+            <span class="tp-overall-meta">${pct}%${updTxt ? " · " + escapeHtml(updTxt) : ""}</span>
+          </div>
+          <div class="tp-bar-track"><div class="tp-bar-fill ${allDone ? "done" : ""}" style="width:${pct}%"></div></div>
+        </div>`;
+
+      html += `<div class="tp-sec-head"><span>正在运行 (${running.length})</span><span class="field-hint">${escapeHtml(prog.path || "/content/task_progress.json")}</span></div>`;
+      if (running.length) {
+        html += `<div class="tp-run-list">` + running.map((r) => {
+          const hasEp = r.epoch != null && r.total_epochs != null && Number(r.total_epochs) > 0;
+          const epTxt = hasEp
+            ? `Epoch ${r.epoch}/${r.total_epochs}`
+            : (r.epoch != null ? `Epoch ${r.epoch}` : "运行中");
+          const epPct = hasEp ? Math.min(100, Math.max(0, Math.round((100 * Number(r.epoch)) / Number(r.total_epochs)))) : 0;
+          const subLeft = [r.metric, r.note].filter(Boolean).join(" · ");
+          return `
+            <div class="tp-run-item">
+              <div class="tp-run-top">
+                <span class="tp-run-name" title="${escapeHtml(r.name)}"><span class="pulse-dot"></span>${escapeHtml(r.name)}</span>
+                <span class="tp-epoch-pill">${escapeHtml(epTxt)}</span>
+              </div>
+              ${hasEp ? `<div class="tp-ep-track"><div class="tp-ep-fill" style="width:${epPct}%"></div></div>` : ""}
+              ${subLeft || hasEp ? `<div class="tp-run-sub"><span>${escapeHtml(subLeft || "训练进行中")}</span><span>${hasEp ? epPct + "%" : ""}</span></div>` : ""}
+            </div>`;
+        }).join("") + `</div>`;
+      } else if (allDone) {
+        html += `<div class="tp-empty" style="padding:12px;color:#15803D;border-color:rgba(22,163,74,0.3)">✓ 全部 ${tot} 个任务已完成</div>`;
+      } else {
+        html += `<div class="tp-empty" style="padding:10px">当前无运行中的任务</div>`;
+      }
+
+      html += `<div class="tp-sec-head"><span>已完成任务 (${completed.length})</span></div>`;
+      if (completed.length) {
+        html += `<div class="tp-done-list">` + completed.map((c) => {
+          const meta = [c.metric, c.finished_at].filter(Boolean).join(" · ");
+          const tip = meta ? `${c.name} (${meta})` : c.name;
+          return `<span class="tp-done-chip" title="${escapeHtml(tip)}"><span>✓</span><span class="tp-done-nm">${escapeHtml(c.name)}</span>${c.metric ? `<span class="tp-done-meta">${escapeHtml(c.metric)}</span>` : ""}</span>`;
+        }).join("") + `</div>`;
+      } else {
+        html += `<div class="empty-hint" style="padding:4px 2px">暂无已完成任务</div>`;
+      }
+      bodyEl.innerHTML = html;
+    } else if (prog.found && prog.error) {
+      titleEl.textContent = "训练任务实时进度";
+      badgeEl.textContent = "解析异常";
+      badgeEl.className = "badge warn";
+      bodyEl.innerHTML = `<div class="tp-empty">${escapeHtml(prog.error)}<br/><code>${escapeHtml(prog.path || "/content/task_progress.json")}</code></div>`;
+    } else {
+      titleEl.textContent = "训练任务实时进度";
+      badgeEl.textContent = "未写入进度";
+      badgeEl.className = "badge";
+      bodyEl.innerHTML = `<div class="tp-empty">未检测到 <code>${escapeHtml(prog.path || "/content/task_progress.json")}</code><br/>在训练脚本中按约定写入该 JSON 文件，即可实时显示任务总数（已完成/总数）、当前任务 Epoch 进度与已完成任务名称列表。</div>`;
+    }
 
     const logs = tel.logs || {};
     const cands = logs.candidates || ["auto"];
@@ -5450,13 +5596,19 @@ function renderState(st) {
         ? "GPU 硬件实时遥测（采集异常，会话运行中）"
         : "GPU 硬件实时遥测（正在采集独立内核遥测...）";
       document.getElementById("gpuDriver").textContent = telErr ? "遥测异常" : "采集中";
-      document.getElementById("procCountBadge").textContent = telErr ? "遥测中断" : "采集中";
-      document.getElementById("procBody").innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--text-3);padding:20px">${escapeHtml(telErr || "会话在线，正在等待远端遥测数据返回...")}</td></tr>`;
+      document.getElementById("progCardTitle").textContent = "训练任务实时进度";
+      const pbEl = document.getElementById("progCountBadge");
+      pbEl.textContent = telErr ? "遥测中断" : "采集中";
+      pbEl.className = telErr ? "badge warn" : "badge";
+      document.getElementById("taskProgressBody").innerHTML = `<div class="tp-empty">${escapeHtml(telErr || "会话在线，正在等待远端进度数据返回...")}</div>`;
     } else {
       document.getElementById("gpuName").textContent = "GPU 硬件实时遥测（当前无活跃会话）";
       document.getElementById("gpuDriver").textContent = "闲置";
-      document.getElementById("procCountBadge").textContent = "0 个进程";
-      document.getElementById("procBody").innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--text-3);padding:20px">当前无运行中的 GPU 会话</td></tr>';
+      document.getElementById("progCardTitle").textContent = "训练任务实时进度";
+      const pbEl = document.getElementById("progCountBadge");
+      pbEl.textContent = "任务 0/0";
+      pbEl.className = "badge";
+      document.getElementById("taskProgressBody").innerHTML = '<div class="tp-empty">当前无运行中的 GPU 会话</div>';
     }
     ["ringGpu","ringVram","ringPower","ringTemp"].forEach((id) => setRing(id, 0));
     ["valGpu","valVram","valPower","valTemp"].forEach((id) => document.getElementById(id).textContent = "--");

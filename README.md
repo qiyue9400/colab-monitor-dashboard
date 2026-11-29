@@ -28,9 +28,10 @@
   - 同时支持 `OAuth2` 主号与多个 `ADC`（`authorized_user` JSON 凭据）副号。
   - 实时显示各账号剩余积分（CU）、实时计费速率（CU/hr）、预计续航、活跃会话列表及全局汇总，支持横向滚动与滚轮切换。
   - 邮箱隐私脱敏展示：实时监控卡片与算力申请界面自动对邮箱脱敏（如 `use***@gmail`），仅在「账号管理与全局设置」弹窗中显示完整邮箱。
-- **GPU / TPU 实时遥测**
+- **GPU / TPU 实时遥测与训练任务进度面板**
   - 采用独立空闲 Jupyter 内核直连采集（REST + WebSocket），即使主内核正在前台同步执行耗时训练也不会阻塞或超时。
-  - 展示远程实例的 GPU 利用率、显存占用、温度、功耗、主机 CPU/内存/磁盘、运行进程及训练日志自动追踪（支持下拉切换监控会话与保留单会话趋势曲线）。
+  - 展示远程实例的 GPU 利用率、显存占用、温度、功耗、主机 CPU/内存/磁盘及单会话历史趋势曲线。
+  - **训练任务实时进度面板（`/content/task_progress.json`）**：自动读取远端 `/content/task_progress.json`（兼容 1–2 层项目子目录），实时展示总任务进度（`任务 xx/xx` 与总进度条）、所有正在运行的子任务（`Epoch xx/xx`、单任务进度条与关键指标）以及已完成任务的完整名称列表。
   - 自动递归扫描 `/content`（自动跳过 `data`/`datasets`/`weights`/`.git`/`drive` 等大目录，最多 6 层）与 `/tmp` 下的 `.log`/`.out` 日志文件及项目 `outputs/`、`results/`、`zips/` 下的最新产物（`.zip`/`.csv`/`.json`/`.jsonl`）；若当前训练未落盘到 `.log`，日志区会提示并展示最近产出的结果文件列表。
 - **标签页式并发抢卡器（GPU + TPU + 高内存 + 多账号聚合竞速）**
   - 固定「🏠 首页」展示全局在线算力、快速释放按钮、并发任务总览与汇总日志；点击「＋ 新建任务」可同时开启多个独立倒计时任务标签页。
@@ -101,7 +102,7 @@ python build_exe.py
    - 指定独立会话文件 `--config <会话配置路径，如 ~/.config/colab-cli/sessions_account2.json>`
    - 完整命令前缀：`colab --auth=adc --config <会话配置路径> <sessions|usage|upload|download|exec|stop> ...`
 
-> 桌面监控看板本地 HTTP 状态接口默认在 `http://127.0.0.1:17865/`。看板会自动扫描远端 `/content`（最多 6 层，自动跳过 `data`/`datasets`/`weights`/`.git`/`drive`）及 `/tmp` 下的 `.log` / `.out` 日志文件，以及 `outputs/`、`results/`、`zips/` 下的最新产物文件。
+> 桌面监控看板本地 HTTP 状态接口默认在 `http://127.0.0.1:17865/`。看板会自动读取远端 `/content/task_progress.json` 展示任务与 Epoch 实时进度，自动扫描 `/content`（最多 6 层，自动跳过 `data`/`datasets`/`weights`/`.git`/`drive`）及 `/tmp` 下的 `.log` / `.out` 日志文件，以及 `outputs/`、`results/`、`zips/` 下的最新产物文件。
 
 ## 二、严格协作流程
 
@@ -111,7 +112,7 @@ python build_exe.py
 2. 代码就绪后通知我申请算力：
    - 本地检查通过后暂停并告知：代码已就绪、建议申请的显卡/TPU 规格及预计耗时。
    - 等我通过监控看板抢到算力并通知你后，再执行 `sessions` 确认在线会话并连接上机。
-3. 远程执行、日志落盘与监控规范：
+3. 远程执行、日志落盘与任务进度上报规范：
    - PowerShell 下通过单引号 here-string（`@' ... '@`）向 `colab exec` 传 Python 代码，避免变量误展开。
    - 严禁在 Jupyter 内核里前台同步阻塞跑长时间训练（不要直接 `subprocess.run(...)` 跑训练），否则会占死默认内核并导致后续 `colab exec` 排队超时。
    - 所有长时间训练/评测必须脱离内核后台启动，且强制无缓冲（`python3 -u` / `PYTHONUNBUFFERED=1`）把 `stdout` 和 `stderr` 重定向到 `/content/<任务名>.log`（方便监控看板 `auto` 模式自动捕获并实时滚屏）：
@@ -131,7 +132,28 @@ python build_exe.py
      print(f"STARTED PID={p.pid} LOG={log_path}")
      ```
      或使用 shell 方式：`nohup env PYTHONUNBUFFERED=1 python3 -u ... > /content/<任务名>.log 2>&1 < /dev/null &`。
-   - 启动后必须立即向我汇报：后台进程 `PID`、远端日志文件完整路径（如 `/content/<任务名>.log`）以及产物输出目录；之后配合定时巡检读取该日志尾部和 `nvidia-smi` 查看进度。
+   - **实时写入训练任务进度文件 `/content/task_progress.json`**：在训练/调度脚本中，每次任务开始、每个 Epoch 结束、每个任务完成时，使用「临时文件 + `os.replace`」原子更新 `/content/task_progress.json`（多进程并发时注意加文件锁或由主调度进程汇总写入），格式如下：
+     ```json
+     {
+       "suite_name": "实验套件名称",
+       "total_tasks": 12,
+       "completed_tasks": 3,
+       "running": [
+         {
+           "name": "variantA_seed1",
+           "epoch": 12,
+           "total_epochs": 30,
+           "metric": "val_auc=0.9312",
+           "note": "loss=0.142"
+         }
+       ],
+       "completed": [
+         {"name": "baseline_seed1", "metric": "test_auc=0.9250", "finished_at": "16:12:05"}
+       ],
+       "updated_at": "2026-11-29 16:20:30"
+     }
+     ```
+   - 启动后必须立即向我汇报：后台进程 `PID`、远端日志文件完整路径（如 `/content/<任务名>.log`）、进度文件路径（`/content/task_progress.json`）以及产物输出目录；之后配合定时巡检读取日志尾部和 `nvidia-smi` 查看进度。
    - 断点续跑优先：每完成关键阶段及时打包（建议放到 `/content/zips/` 或 `/content/outputs/`）拉回本地存档并校验完整性。
 4. 跑完立刻拉回结果并释放算力：
    - 全部训练结束并把结果拉回本地校验完整后，立即执行 `colab ... stop -s <会话名>` 释放算力，并用 `sessions` 和 `usage` 确认在线会话为 `0`、计费速率为 `0.00/hr`，清理临时打包文件后汇报结果与余额。
