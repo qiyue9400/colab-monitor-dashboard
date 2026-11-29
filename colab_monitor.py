@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Colab Pro Multi-Account & Multi-GPU Real-Time Dashboard — White Liquid Glass v4.9.
+"""Colab Pro Multi-Account & Multi-GPU Real-Time Dashboard — White Liquid Glass v4.9.1.
 
 Features:
   - Dynamic 1–5 Colab Pro accounts management (OAuth2 / ADC, add/edit/enable/remove)
@@ -44,7 +44,7 @@ from pathlib import Path
 import webview
 
 APP_TITLE = "Colab Pro 算力监控看板"
-APP_VERSION = "4.9"
+APP_VERSION = "4.9.1"
 WINDOW_TITLE = f"{APP_TITLE} · {APP_VERSION}"
 MUTEX_NAME = "Local\\ColabProMonitorDashboard_SingleInstance_v2"
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
@@ -4091,6 +4091,7 @@ function jumpToGpuMonitor(key) {
 }
 
 let reqSessionAuto = true;
+const AUTO_TS_NAME_RE = /^colab_[a-z0-9]+_\d{8}_\d{6}(?:_\d+)?$/i;
 
 function makeTimestampSessionName(gpu) {
   const g = String(gpu || formReqGpu || "a100").toLowerCase().replace(/[^a-z0-9]+/g, "") || "gpu";
@@ -4103,7 +4104,8 @@ function makeTimestampSessionName(gpu) {
 function refreshAutoSessionName(force = false) {
   const el = document.getElementById("inReqSession");
   if (!el) return;
-  if (force || reqSessionAuto || !el.value.trim()) {
+  const cur = el.value.trim();
+  if (force || reqSessionAuto || !cur || AUTO_TS_NAME_RE.test(cur)) {
     reqSessionAuto = true;
     el.value = makeTimestampSessionName(formReqGpu);
     const td = document.getElementById("tdSession");
@@ -4122,6 +4124,7 @@ function selectReqTab(tabId) {
       if (t) {
         formReqAcc = t.account_id;
         formReqGpu = t.gpu;
+        reqSessionAuto = true;
         document.getElementById("inReqInterval").value = t.interval_sec;
         document.getElementById("inReqSession").value = t.session_name;
         document.getElementById("selReqMode").value = t.mode || "loop";
@@ -4552,6 +4555,9 @@ function renderRequesterAndAlerts(st) {
 
 function pickReqAcc(aid) {
   formReqAcc = aid;
+  if (activeReqTab === "new" && reqSessionAuto) {
+    refreshAutoSessionName(true);
+  }
   syncReqChoiceUI();
 }
 
@@ -4992,15 +4998,21 @@ document.getElementById("btnReqAdd").onclick = async () => {
   const intervalSec = Math.max(15, Math.min(3600, Number(document.getElementById("inReqInterval").value) || 120));
   document.getElementById("inReqInterval").value = intervalSec;
   const hmChk = document.getElementById("chkReqHighMem");
+  const sessEl = document.getElementById("inReqSession");
+  const curVal = (sessEl.value || "").trim();
+  if (reqSessionAuto || !curVal || AUTO_TS_NAME_RE.test(curVal)) {
+    refreshAutoSessionName(true);
+  }
   const res = await apiPost("/api/requester/add", {
     account_id: formReqAcc,
     gpu: formReqGpu,
     high_mem: Boolean(hmChk && !hmChk.disabled && hmChk.checked),
     interval_sec: intervalSec,
-    session_name: document.getElementById("inReqSession").value,
+    session_name: sessEl.value,
     mode: document.getElementById("selReqMode").value,
   });
   if (res && res.ok) {
+    sessEl.value = res.session_name;
     reqSessionAuto = true;
     activeReqTab = res.task_id;
     showToast(`已创建标签并启动抢卡 (${res.session_name})`);
