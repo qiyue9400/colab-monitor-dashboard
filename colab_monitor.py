@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Colab Pro Multi-Account & Multi-GPU Real-Time Dashboard — White Liquid Glass v4.9.1.
+"""Colab Pro Multi-Account & Multi-GPU Real-Time Dashboard — White Liquid Glass v5.0.
 
 Features:
   - Dynamic 1–5 Colab Pro accounts management (OAuth2 / ADC, add/edit/enable/remove)
@@ -22,6 +22,7 @@ import http.server
 import json
 import os
 import queue
+import random
 import re
 import socket
 import socketserver
@@ -44,7 +45,7 @@ from pathlib import Path
 import webview
 
 APP_TITLE = "Colab Pro 算力监控看板"
-APP_VERSION = "4.9.1"
+APP_VERSION = "5.0"
 WINDOW_TITLE = f"{APP_TITLE} · {APP_VERSION}"
 MUTEX_NAME = "Local\\ColabProMonitorDashboard_SingleInstance_v2"
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
@@ -470,6 +471,8 @@ def _default_settings() -> dict:
         "req_interval_sec": 120,
         "req_session_name": "colab_a100",
         "req_mode": "loop",
+        "req_agg_enabled": False,
+        "req_agg_accounts": [],
         "accounts": _default_accounts(),
     }
 
@@ -1698,8 +1701,11 @@ class GpuRequestTask:
         self.state: dict = {
             "task_id": task_id,
             "active": True,
+            "is_aggregate": False,
             "phase": "checking",
             "account_id": account_id,
+            "account_ids": [account_id],
+            "account_shorts": [account_short],
             "account_short": account_short,
             "gpu": gpu,
             "gpu_label": disp,
@@ -1901,6 +1907,449 @@ class GpuRequestTask:
             self._wake_event.wait(timeout=interval)
 
 
+class AggregateGpuRequestTask:
+    """Multi-account race GPU auto-request job.
+
+    Multiple accounts request the same target GPU/TPU concurrently:
+      - As soon as one account acquires a GPU, the remaining accounts cancel.
+      - If 2+ accounts acquire in the same round/window, 1 winner is kept at
+        random and all surplus GPUs are automatically stopped/released.
+      - Any force-killed in-flight loser gets an asynchronous sessions check
+        and automatic stop if Colab's backend finished allocating a GPU anyway.
+    """
+
+    def __init__(
+        self,
+        manager: "MultiGpuRequester",
+        *,
+        task_id: str,
+        account_ids: list[str],
+        account_shorts: list[str],
+        gpu: str,
+        high_mem: bool = False,
+        interval_sec: int,
+        session_name: str,
+        mode: str,
+    ) -> None:
+        self.manager = manager
+        self.task_id = task_id
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._active_procs: dict[str, subprocess.Popen] = {}
+        self._settle_window_sec: float = 3.0
+        self._logs: collections.deque[dict] = collections.deque(maxlen=60)
+        spec = ACCELERATOR_SPECS.get(gpu, {"kind": "gpu", "high_mem": "no"})
+        eff_hm = bool(high_mem) and spec.get("high_mem") != "no"
+        disp = _accel_label(gpu, eff_hm)
+        joined = "+".join(account_shorts)
+        self.state: dict = {
+            "task_id": task_id,
+            "active": True,
+            "is_aggregate": True,
+            "phase": "checking",
+            "account_id": account_ids[0],
+            "account_ids": list(account_ids),
+            "account_shorts": list(account_shorts),
+            "account_short": f"聚合({len(account_ids)}号)",
+            "winner_account_id": "",
+            "winner_account_short": "",
+            "gpu": gpu,
+            "gpu_label": disp,
+            "high_mem": eff_hm,
+            "interval_sec": interval_sec,
+            "session_name": session_name,
+            "mode": mode,
+            "attempt_count": 0,
+            "started_at": datetime.now().strftime("%H:%M:%S"),
+            "last_attempt_at": "",
+            "last_result": f"已启动聚合竞速：{joined} · {disp} · 每 {interval_sec}s",
+            "next_attempt_ts": 0.0,
+        }
+        self._log_task("info", f"创建聚合任务：{joined} · {disp} · 每 {interval_sec}s")
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+
+    def _log_task(self, level: str, text: str) -> None:
+        entry = {"time": datetime.now().strftime("%H:%M:%S"), "level": level, "text": text}
+        with self._lock:
+            self._logs.appendleft(entry)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            d = dict(self.state)
+            d["logs"] = list(self._logs)
+            return d
+
+    def retry_now(self) -> bool:
+        with self._lock:
+            if not self.state["active"]:
+                return False
+            self.state["next_attempt_ts"] = 0.0
+        self._log_task("info", "收到手动立即重试指令")
+        self.manager.add_log("info", f"[{self.state['account_short']}·{self.state['gpu']}·{self.state['session_name']}] 收到立即重试指令")
+        self._wake_event.set()
+        return True
+
+    def _kill_procs(self, exclude_acc_ids: set[str] | None = None) -> list[str]:
+        killed: list[str] = []
+        with self._lock:
+            items = list(self._active_procs.items())
+        for aid, proc in items:
+            if exclude_acc_ids and aid in exclude_acc_ids:
+                continue
+            if proc is not None and proc.poll() is None:
+                _kill_process_tree(proc.pid)
+                killed.append(aid)
+        return killed
+
+    def stop(self, silent: bool = False) -> None:
+        self._stop_event.set()
+        self._wake_event.set()
+        self._kill_procs()
+        if self._thread.is_alive() and self._thread is not threading.current_thread():
+            self._thread.join(timeout=3.0)
+        with self._lock:
+            was_active = self.state["active"]
+            self.state["active"] = False
+            self.state["next_attempt_ts"] = 0.0
+            if self.state["phase"] != "acquired":
+                self.state["phase"] = "stopped"
+            if was_active and not silent:
+                self.state["last_result"] = "已手动停止"
+                self._logs.appendleft({"time": datetime.now().strftime("%H:%M:%S"), "level": "warn", "text": "已手动停止"})
+                self.manager.add_log(
+                    "warn",
+                    f"[{self.state['account_short']}·{self.state['gpu']}·{self.state['session_name']}] 已手动停止",
+                )
+
+    def _run_account_cli(
+        self,
+        acc_id: str,
+        args: list[str],
+        env_extra: dict[str, str],
+        timeout: int,
+    ) -> tuple[int, str, str]:
+        proc = subprocess.Popen(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=_clean_env(env_extra),
+            creationflags=CREATE_NO_WINDOW,
+        )
+        with self._lock:
+            self._active_procs[acc_id] = proc
+        try:
+            out, err = proc.communicate(timeout=timeout)
+            return proc.returncode, out, err
+        except subprocess.TimeoutExpired:
+            _kill_process_tree(proc.pid)
+            try:
+                proc.wait(timeout=1)
+            except Exception:
+                pass
+            return -1, "", f"请求超时 ({timeout}s)"
+        except Exception as exc:
+            _kill_process_tree(proc.pid)
+            return -1, "", str(exc)
+        finally:
+            with self._lock:
+                if self._active_procs.get(acc_id) is proc:
+                    self._active_procs.pop(acc_id, None)
+
+    def _release_surplus_session(
+        self,
+        cfg_copy: dict,
+        acc_id: str,
+        acc_short: str,
+        sname: str,
+        gpu: str,
+        tag: str,
+        reason: str,
+    ) -> bool:
+        self.manager.backend.suppress_session_alerts(acc_id, sname)
+        sess = SessionInfo(acc_id, acc_short, sname, "", gpu, "", "")
+        ok = False
+        msg = ""
+        for _ in range(2):
+            ok, msg = stop_remote_session(cfg_copy, sess)
+            if ok:
+                break
+        if ok:
+            self._log_task("warn", f"{reason}：已自动释放 {acc_short} 的多余会话 {sname}")
+            self.manager.add_log("warn", f"{tag} {reason}：已自动释放 {acc_short} 的多余会话 {sname}")
+        else:
+            self._log_task("err", f"{reason}：释放 {acc_short} 多余会话 {sname} 失败（{msg[:80]}），请手动确认")
+            self.manager.add_log("err", f"{tag} {reason}：释放 {acc_short} 多余会话失败（{msg[:80]}）")
+        return ok
+
+    def _orphan_cleanup_check(
+        self,
+        cfg_copy: dict,
+        acc_id: str,
+        acc_short: str,
+        sname: str,
+        gpu: str,
+        tag: str,
+    ) -> None:
+        """Check whether a force-cancelled loser actually got assigned on Colab and release it."""
+        prefix, env_extra, err_msg = _account_prefix(cfg_copy, acc_id)
+        if err_msg:
+            return
+        time.sleep(1.5)
+        rc_s, out_s, _ = _run_cli(prefix + ["sessions"], env_extra=env_extra, timeout=16)
+        if rc_s != 0:
+            return
+        existing = _parse_sessions_output(acc_id, acc_short, out_s)
+        matched = next((s for s in existing if s.name == sname), None)
+        if matched is not None:
+            self._release_surplus_session(
+                cfg_copy, acc_id, acc_short, sname, matched.hardware or gpu, tag, "取消兜底清理"
+            )
+
+    def _loop(self) -> None:
+        while not self._stop_event.is_set():
+            with self._lock:
+                acc_ids = list(self.state["account_ids"])
+                acc_shorts = list(self.state["account_shorts"])
+                gpu = self.state["gpu"]
+                disp = self.state.get("gpu_label") or _accel_label(gpu, bool(self.state.get("high_mem")))
+                high_mem = bool(self.state.get("high_mem", False))
+                sname = self.state["session_name"]
+                interval = int(self.state["interval_sec"])
+                mode = self.state["mode"]
+                self.state["attempt_count"] += 1
+                n = self.state["attempt_count"]
+                self.state["phase"] = "requesting"
+                self.state["last_attempt_at"] = datetime.now().strftime("%H:%M:%S")
+                self.state["next_attempt_ts"] = 0.0
+                self.state["last_result"] = f"第 {n} 轮：{' + '.join(acc_shorts)} 并发申请 {disp}..."
+
+            short_map = dict(zip(acc_ids, acc_shorts))
+            tag = f"[聚合({len(acc_ids)}号)·{disp}·{sname}]"
+            with self.manager.backend.lock:
+                cfg_copy = json.loads(json.dumps(self.manager.backend.cfg, ensure_ascii=False))
+
+            spec = ACCELERATOR_SPECS.get(gpu, {"kind": "gpu", "high_mem": "no"})
+            valid_entries: list[tuple[str, str, list[str], dict[str, str]]] = []
+            config_errors: list[str] = []
+            for aid in acc_ids:
+                if self.manager._account_is_zero_balance(aid):
+                    config_errors.append(f"{short_map[aid]}: 无积分 (0 CU)")
+                    continue
+                prefix, env_extra, err_msg = _account_prefix(cfg_copy, aid)
+                if err_msg:
+                    config_errors.append(f"{short_map[aid]}: {err_msg}")
+                else:
+                    valid_entries.append((aid, short_map[aid], prefix, env_extra))
+
+            if not valid_entries:
+                err_txt = "; ".join(config_errors) or "无可用账号凭据"
+                with self._lock:
+                    self.state["active"] = False
+                    self.state["phase"] = "failed"
+                    self.state["last_result"] = err_txt
+                self._log_task("err", err_txt)
+                self.manager.add_log("err", f"{tag} {err_txt}")
+                return
+
+            self._log_task("info", f"第 {n} 轮并发发起申请：{' + '.join(s for _, s, _, _ in valid_entries)} -> {disp}")
+            self.manager.add_log("info", f"{tag} 第 {n} 轮并发发起申请（{len(valid_entries)} 账号）")
+
+            round_lock = threading.Lock()
+            first_win_event = threading.Event()
+            round_cancel_event = threading.Event()
+            winners: list[dict] = []
+            failures: dict[str, str] = {}
+            inflight_new_accs: set[str] = set()
+
+            def _worker(aid: str, ashort: str, prefix: list[str], env_extra: dict[str, str]) -> None:
+                if self._stop_event.is_set() or round_cancel_event.is_set():
+                    return
+                # Pre-check existing session with same name
+                rc_s, out_s, _ = self._run_account_cli(aid, prefix + ["sessions"], env_extra=env_extra, timeout=16)
+                if self._stop_event.is_set() or round_cancel_event.is_set():
+                    return
+                if rc_s == 0:
+                    existing = _parse_sessions_output(aid, ashort, out_s)
+                    matched = next((s for s in existing if s.name == sname), None)
+                    if matched is not None:
+                        with round_lock:
+                            winners.append({
+                                "account_id": aid,
+                                "account_short": ashort,
+                                "hw": matched.hardware or gpu,
+                                "endpoint": matched.endpoint,
+                                "newly_created": False,
+                            })
+                        first_win_event.set()
+                        return
+
+                if self._stop_event.is_set() or round_cancel_event.is_set():
+                    return
+
+                cli_cmd = prefix + ["new", "-s", sname]
+                if spec["kind"] == "tpu":
+                    cli_cmd += ["--tpu", gpu]
+                else:
+                    cli_cmd += ["--gpu", gpu]
+                if high_mem and spec.get("high_mem") != "no":
+                    cli_cmd.append("--high-mem")
+
+                req_env = dict(env_extra)
+                req_env["COLAB_CLI_ASSIGN_RETRIES"] = "0"
+                with round_lock:
+                    inflight_new_accs.add(aid)
+                rc, out, err = self._run_account_cli(aid, cli_cmd, env_extra=req_env, timeout=75)
+                if rc == 0:
+                    with round_lock:
+                        winners.append({
+                            "account_id": aid,
+                            "account_short": ashort,
+                            "hw": gpu,
+                            "endpoint": "",
+                            "newly_created": True,
+                        })
+                    first_win_event.set()
+                    return
+
+                if not self._stop_event.is_set() and not round_cancel_event.is_set():
+                    reason = _extract_error(out, err, rc)
+                    with round_lock:
+                        failures[ashort] = reason
+
+            threads: list[tuple[str, threading.Thread]] = []
+            for aid, ashort, prefix, env_extra in valid_entries:
+                th = threading.Thread(target=_worker, args=(aid, ashort, prefix, env_extra), daemon=True)
+                th.start()
+                threads.append((aid, th))
+
+            # Wait until all workers finish OR first win triggers cancellation
+            while any(th.is_alive() for _, th in threads):
+                if self._stop_event.is_set():
+                    round_cancel_event.set()
+                    self._kill_procs()
+                    break
+                if first_win_event.is_set():
+                    round_cancel_event.set()
+                    # Brief settle window to catch true simultaneous wins before killing stragglers
+                    settle_deadline = time.monotonic() + self._settle_window_sec
+                    while time.monotonic() < settle_deadline and any(th.is_alive() for _, th in threads):
+                        if self._stop_event.is_set():
+                            break
+                        time.sleep(0.1)
+                    break
+                time.sleep(0.1)
+
+            with round_lock:
+                win_ids_now = {w["account_id"] for w in winners}
+            killed_accs = self._kill_procs(exclude_acc_ids=win_ids_now)
+            for _, th in threads:
+                th.join(timeout=3.5)
+
+            if self._stop_event.is_set():
+                return
+
+            with round_lock:
+                round_winners = list(winners)
+                round_failures = dict(failures)
+                had_inflight_new = set(inflight_new_accs)
+
+            if round_winners:
+                if len(round_winners) == 1:
+                    chosen = round_winners[0]
+                    surplus: list[dict] = []
+                else:
+                    chosen = random.choice(round_winners)
+                    surplus = [w for w in round_winners if w["account_id"] != chosen["account_id"]]
+                    all_w_names = "、".join(w["account_short"] for w in round_winners)
+                    drop_names = "、".join(w["account_short"] for w in surplus)
+                    tie_msg = f"第 {n} 轮有 {len(round_winners)} 个账号同时抢到（{all_w_names}），随机保留 {chosen['account_short']}，自动放弃 {drop_names}"
+                    self._log_task("warn", tie_msg)
+                    self.manager.add_log("warn", f"{tag} {tie_msg}")
+
+                # Immediately release surplus GPUs from simultaneous tie-break wins
+                if surplus:
+                    drop_threads: list[threading.Thread] = []
+                    for sw in surplus:
+                        if sw.get("newly_created", True):
+                            dt = threading.Thread(
+                                target=self._release_surplus_session,
+                                args=(cfg_copy, sw["account_id"], sw["account_short"], sname, sw["hw"], tag, "同时命中随机放弃"),
+                                daemon=True,
+                            )
+                            dt.start()
+                            drop_threads.append(dt)
+                    for dt in drop_threads:
+                        dt.join(timeout=26.0)
+
+                # Safety sweep: verify any force-killed in-flight `colab new` loser didn't allocate on server
+                win_all_ids = {w["account_id"] for w in round_winners}
+                orphan_candidates = [
+                    aid for aid in killed_accs
+                    if aid not in win_all_ids and aid in had_inflight_new
+                ]
+                for o_aid in orphan_candidates:
+                    threading.Thread(
+                        target=self._orphan_cleanup_check,
+                        args=(cfg_copy, o_aid, short_map[o_aid], sname, gpu, tag),
+                        daemon=True,
+                    ).start()
+
+                cancelled_others = [short_map[aid] for aid in acc_ids if aid != chosen["account_id"] and aid not in {w["account_id"] for w in surplus}]
+                extra_note = ""
+                if surplus:
+                    extra_note = f"（同时命中，已随机放弃 {'、'.join(w['account_short'] for w in surplus)}）"
+                elif cancelled_others:
+                    extra_note = f"（已取消 {'、'.join(cancelled_others)}）"
+
+                win_short = chosen["account_short"]
+                win_hw = chosen["hw"]
+                win_disp = _accel_label(win_hw, high_mem)
+                res_txt = f"聚合抢卡成功！{win_short} 已获得 {win_disp}{extra_note}"
+                with self._lock:
+                    self.state["active"] = False
+                    self.state["phase"] = "acquired"
+                    self.state["account_id"] = chosen["account_id"]
+                    self.state["account_short"] = f"聚合→{win_short}"
+                    self.state["winner_account_id"] = chosen["account_id"]
+                    self.state["winner_account_short"] = win_short
+                    self.state["last_result"] = res_txt
+                self._log_task("ok", f"第 {n} 轮{res_txt}")
+                self.manager.add_log("ok", f"{tag} 第 {n} 轮{res_txt}")
+                self.manager.backend.on_gpu_acquired(chosen["account_id"], sname, win_hw, endpoint=chosen["endpoint"])
+                return
+
+            # No winner in this round
+            fail_parts = [f"{k}: {v}" for k, v in round_failures.items()]
+            fail_parts.extend(config_errors)
+            summary = "；".join(fail_parts[:4]) or "本轮全部未分配"
+            if mode == "once":
+                with self._lock:
+                    self.state["active"] = False
+                    self.state["phase"] = "failed"
+                    self.state["last_result"] = f"失败：{summary}"
+                self._log_task("err", f"第 {n} 轮全部失败：{summary}")
+                self.manager.add_log("err", f"{tag} 第 {n} 轮全部失败：{summary}")
+                return
+
+            next_ts = time.time() + interval
+            with self._lock:
+                self.state["phase"] = "waiting"
+                self.state["next_attempt_ts"] = next_ts
+                self.state["last_result"] = f"第 {n} 轮未分配（{summary}），{interval}s 后重试"
+            self._log_task("warn", f"第 {n} 轮未分配：{summary} -> 等 {interval}s")
+            self.manager.add_log("warn", f"{tag} 第 {n} 轮未分配：{summary} -> 等 {interval}s")
+
+            self._wake_event.clear()
+            self._wake_event.wait(timeout=interval)
+
+
 class MultiGpuRequester:
     """Manages multiple concurrent GPU auto-request tasks across 1–5 accounts."""
 
@@ -1924,6 +2373,20 @@ class MultiGpuRequester:
             self._logs.clear()
         return {"ok": True}
 
+    def _account_is_zero_balance(self, account_id: str) -> bool:
+        """True when latest known balance for account_id is <= 0 CU."""
+        with self.backend.lock:
+            sp = getattr(self.backend, "latest_snaps", {}).get(account_id)
+            if sp is not None and getattr(sp, "ok", False) and getattr(sp, "balance", None) is not None:
+                return float(sp.balance) <= 0.0
+            st_acc = (self.backend.state.get("accounts") or {}).get(account_id)
+            if isinstance(st_acc, dict) and st_acc.get("ok") and st_acc.get("balance") is not None:
+                try:
+                    return float(st_acc["balance"]) <= 0.0
+                except Exception:
+                    return False
+        return False
+
     def add_task(
         self,
         account_id: str,
@@ -1932,6 +2395,8 @@ class MultiGpuRequester:
         session_name: str,
         mode: str = "loop",
         high_mem: bool = False,
+        aggregate: bool = False,
+        account_ids: list[str] | None = None,
     ) -> dict:
         gpu_u = str(gpu or "A100").strip().upper()
         if gpu_u not in SUPPORTED_GPUS:
@@ -1941,36 +2406,82 @@ class MultiGpuRequester:
         disp = _accel_label(gpu_u, eff_hm)
         interval = max(15, min(3600, int(interval_sec or 120)))
         req_mode = "once" if mode == "once" else "loop"
+        use_agg = bool(aggregate)
 
         raw_session_name = (session_name or "").strip()
         with self.backend.lock:
-            acc = _find_account(self.backend.cfg, account_id)
-            if acc is None:
-                return {"ok": False, "message": f"账号不存在: {account_id}"}
-            if not acc.get("enabled", True):
-                return {"ok": False, "message": f"账号 {acc.get('name')} 已停用，请先在设置中启用"}
-            acc_short = str(acc.get("short_name") or account_id)
+            def _is_zero_bal_locked(aid: str) -> bool:
+                sp = getattr(self.backend, "latest_snaps", {}).get(aid)
+                if sp is not None and getattr(sp, "ok", False) and getattr(sp, "balance", None) is not None:
+                    return float(sp.balance) <= 0.0
+                st_acc = (self.backend.state.get("accounts") or {}).get(aid)
+                if isinstance(st_acc, dict) and st_acc.get("ok") and st_acc.get("balance") is not None:
+                    try:
+                        return float(st_acc["balance"]) <= 0.0
+                    except Exception:
+                        return False
+                return False
+
+            if use_agg:
+                raw_ids = [str(x).strip() for x in (account_ids or []) if str(x).strip()]
+                dedup_ids: list[str] = []
+                for aid in raw_ids:
+                    if aid not in dedup_ids:
+                        dedup_ids.append(aid)
+                if len(dedup_ids) < 2:
+                    return {"ok": False, "message": "聚合申请请至少选择 2 个有积分的启用账号"}
+                agg_shorts: list[str] = []
+                for aid in dedup_ids:
+                    acc = _find_account(self.backend.cfg, aid)
+                    if acc is None:
+                        return {"ok": False, "message": f"账号不存在: {aid}"}
+                    if not acc.get("enabled", True):
+                        return {"ok": False, "message": f"账号 {acc.get('name')} 已停用，请先在设置中启用"}
+                    if _is_zero_bal_locked(aid):
+                        return {"ok": False, "message": f"账号 {acc.get('short_name') or aid} 当前无积分 (0.00 CU)，不能参与聚合申请"}
+                    agg_shorts.append(str(acc.get("short_name") or aid))
+                target_ids = dedup_ids
+                acc_short = f"聚合({len(dedup_ids)}号)"
+            else:
+                acc = _find_account(self.backend.cfg, account_id)
+                if acc is None:
+                    return {"ok": False, "message": f"账号不存在: {account_id}"}
+                if not acc.get("enabled", True):
+                    return {"ok": False, "message": f"账号 {acc.get('name')} 已停用，请先在设置中启用"}
+                if _is_zero_bal_locked(account_id):
+                    return {"ok": False, "message": f"账号 {acc.get('short_name') or account_id} 当前无积分 (0.00 CU)，不能申请算力"}
+                acc_short = str(acc.get("short_name") or account_id)
+                target_ids = [account_id]
+                agg_shorts = [acc_short]
+
             sname = _sanitize_session_name(raw_session_name, gpu_u)
             live_names = {
-                s.name for s in self.backend.sessions_by_key.values() if s.account_id == account_id
+                s.name for s in self.backend.sessions_by_key.values() if s.account_id in target_ids
             }
 
             # Persist last-used defaults
-            self.backend.cfg["req_account"] = account_id
+            if not use_agg:
+                self.backend.cfg["req_account"] = account_id
             self.backend.cfg["req_gpu"] = gpu_u
             self.backend.cfg["req_high_mem"] = eff_hm
             self.backend.cfg["req_interval_sec"] = interval
             self.backend.cfg["req_session_name"] = sname
             self.backend.cfg["req_mode"] = req_mode
+            self.backend.cfg["req_agg_enabled"] = use_agg
+            if use_agg:
+                self.backend.cfg["req_agg_accounts"] = list(target_ids)
             self.backend.state["settings"] = json.loads(json.dumps(self.backend.cfg, ensure_ascii=False))
             save_settings(self.backend.cfg)
 
         with self._lock:
-            active_names = {
-                t.snapshot()["session_name"]
-                for t in self._tasks.values()
-                if t.snapshot()["active"] and t.snapshot()["account_id"] == account_id
-            }
+            active_names: set[str] = set()
+            for t in self._tasks.values():
+                st = t.snapshot()
+                if not st["active"]:
+                    continue
+                t_accs = set(st.get("account_ids") or [st.get("account_id")])
+                if t_accs & set(target_ids):
+                    active_names.add(st["session_name"])
             used_names = active_names | live_names
             is_auto_ts = (not raw_session_name) or bool(re.search(r"_\d{8}_\d{6}$", sname))
             if sname in used_names:
@@ -1981,19 +2492,32 @@ class MultiGpuRequester:
                         idx += 1
                     sname = f"{base}_{idx}"
                 elif sname in active_names:
-                    return {"ok": False, "message": f"{acc_short} 已有一个同名会话 {sname} 正在申请中，请换个会话名"}
+                    return {"ok": False, "message": f"{acc_short} 已有同名会话 {sname} 正在申请中，请换个会话名"}
             tid = uuid.uuid4().hex[:8]
-            task = GpuRequestTask(
-                self,
-                task_id=tid,
-                account_id=account_id,
-                account_short=acc_short,
-                gpu=gpu_u,
-                high_mem=eff_hm,
-                interval_sec=interval,
-                session_name=sname,
-                mode=req_mode,
-            )
+            if use_agg:
+                task: GpuRequestTask | AggregateGpuRequestTask = AggregateGpuRequestTask(
+                    self,
+                    task_id=tid,
+                    account_ids=target_ids,
+                    account_shorts=agg_shorts,
+                    gpu=gpu_u,
+                    high_mem=eff_hm,
+                    interval_sec=interval,
+                    session_name=sname,
+                    mode=req_mode,
+                )
+            else:
+                task = GpuRequestTask(
+                    self,
+                    task_id=tid,
+                    account_id=account_id,
+                    account_short=acc_short,
+                    gpu=gpu_u,
+                    high_mem=eff_hm,
+                    interval_sec=interval,
+                    session_name=sname,
+                    mode=req_mode,
+                )
             self._tasks[tid] = task
             self._order.insert(0, tid)
             # Prune old inactive tasks beyond 16
@@ -2005,9 +2529,12 @@ class MultiGpuRequester:
                         self._order.remove(old_id)
 
         mode_cn = "循环抢卡" if req_mode == "loop" else "单次申请"
-        self.add_log("info", f"[{acc_short}·{disp}·{sname}] 加入队列（每 {interval}s · {mode_cn}）")
+        if use_agg:
+            self.add_log("info", f"[{acc_short}·{disp}·{sname}] 加入聚合竞速（{'+'.join(agg_shorts)} · 每 {interval}s · {mode_cn}）")
+        else:
+            self.add_log("info", f"[{acc_short}·{disp}·{sname}] 加入队列（每 {interval}s · {mode_cn}）")
         task.start()
-        return {"ok": True, "task_id": tid, "session_name": sname}
+        return {"ok": True, "task_id": tid, "session_name": sname, "is_aggregate": use_agg}
 
     def stop_task(self, task_id: str) -> dict:
         with self._lock:
@@ -2210,6 +2737,17 @@ class MonitorBackend:
             enable_notify=en_n,
             enable_voice=en_v,
         )
+
+    def suppress_session_alerts(self, account_id: str, session_name: str, endpoint: str = "") -> None:
+        """Suppress acquired/released alerts for surplus sessions auto-dropped in aggregate races."""
+        now = time.time()
+        keys = [f"nm:{account_id}:{session_name}"]
+        if endpoint:
+            keys.append(f"ep:{endpoint}")
+        with self.lock:
+            for k in keys:
+                self._dedup_acquired[k] = now
+                self._dedup_released[k] = now
 
     def on_gpu_acquired(self, account_id: str, session_name: str, hardware: str, endpoint: str = "") -> None:
         self._emit_acquired_alert(account_id, session_name, hardware, endpoint=endpoint)
@@ -2688,6 +3226,8 @@ def start_local_server(backend: MonitorBackend) -> tuple[ThreadedHTTPServer, int
                         session_name=str(data.get("session_name", "")),
                         mode=str(data.get("mode", "loop")),
                         high_mem=bool(data.get("high_mem", False)),
+                        aggregate=bool(data.get("aggregate", False)),
+                        account_ids=data.get("account_ids") if isinstance(data.get("account_ids"), list) else None,
                     )
                 )
             elif self.path == "/api/requester/stop_task":
@@ -3141,12 +3681,40 @@ HTML_UI = r"""<!DOCTYPE html>
   .choice-tile.tpu-tile { border-style: dashed; }
   .choice-tile.tpu-tile.active { border-style: solid; background: rgba(88, 86, 214, 0.08); border-color: var(--ios-indigo); box-shadow: 0 0 0 3px rgba(88, 86, 214, 0.12); }
   .choice-tile.tpu-tile.active .ct-main { color: var(--ios-indigo); }
+  .choice-tile.zero-bal, .choice-tile:disabled {
+    opacity: 0.45; cursor: not-allowed; background: rgba(148, 163, 184, 0.08);
+    border-color: rgba(148, 163, 184, 0.25); box-shadow: none;
+  }
+  .choice-grid.dimmed { opacity: 0.52; }
   .high-mem-box {
     display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
     margin-top: 2px; padding: 8px 11px; border-radius: 13px;
     background: var(--glass-sub); border: 1px solid var(--divider);
   }
   .high-mem-box.disabled { opacity: 0.62; }
+  .agg-box {
+    display: flex; flex-direction: column; gap: 8px;
+    padding: 9px 11px; border-radius: 13px;
+    background: var(--glass-sub); border: 1px solid var(--divider);
+  }
+  .agg-acc-list { display: flex; flex-wrap: wrap; gap: 7px; }
+  .agg-acc-chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 6px 10px; border-radius: 11px;
+    background: rgba(255, 255, 255, 0.78); border: 1px solid var(--divider);
+    font-size: 11.5px; font-weight: 600; color: var(--text-1); cursor: pointer;
+    transition: all 0.15s;
+  }
+  .agg-acc-chip input { width: 14px; height: 14px; accent-color: var(--ios-blue); cursor: pointer; }
+  .agg-acc-chip.checked {
+    background: rgba(0, 122, 255, 0.10); border-color: var(--ios-blue); color: var(--ios-blue);
+  }
+  .agg-acc-chip.disabled {
+    opacity: 0.46; cursor: not-allowed; background: rgba(148, 163, 184, 0.10); color: var(--text-3);
+  }
+  .agg-acc-chip.disabled input { cursor: not-allowed; }
+  .agg-acc-sub { font-size: 10.5px; font-family: var(--font-mono); color: var(--text-3); font-weight: 500; }
+  .agg-acc-chip.checked .agg-acc-sub { color: var(--ios-blue); }
 
   .interval-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .interval-custom { width: 86px; flex: none; text-align: center; font-family: var(--font-mono); font-weight: 700; }
@@ -3563,7 +4131,7 @@ HTML_UI = r"""<!DOCTYPE html>
           <div class="field-block">
             <div class="field-label">
               <span>1. 选择申请账号</span>
-              <span class="field-hint">支持在「⚙ 账号/设置」中增删至最多 5 个账号</span>
+              <span id="reqAccHint" class="field-hint">支持在「⚙ 账号/设置」中增删至最多 5 个账号（无积分账号不可选）</span>
             </div>
             <div class="choice-grid cols-acc" id="reqAccChoices"></div>
           </div>
@@ -3645,6 +4213,20 @@ HTML_UI = r"""<!DOCTYPE html>
                 <option value="loop" selected>持续循环，直到申请成功</option>
                 <option value="once">仅申请一次</option>
               </select>
+            </div>
+          </div>
+
+          <div class="field-block">
+            <div class="field-label">
+              <span>6. 聚合申请（可选 · 多账号同时抢一张卡）</span>
+              <span class="field-hint">谁先抢到就用谁并取消其余；若同时抢到则随机保留 1 个并释放多余卡；无积分账号自动不可选</span>
+            </div>
+            <div class="agg-box">
+              <div class="switch-row">
+                <label class="toggle-pill"><input id="chkReqAgg" type="checkbox" /> 启用聚合申请（多账号同时竞速）</label>
+                <span id="reqAggCountHint" class="field-hint">未启用</span>
+              </div>
+              <div id="reqAggAccChoices" class="agg-acc-list hidden"></div>
             </div>
           </div>
 
@@ -3809,7 +4391,13 @@ let lastSeenAlertId = 0;
 
 let formReqAcc = "acc1";
 let formReqGpu = "A100";
+let formReqAggEnabled = false;
+let formReqAggAccounts = [];
 let activeReqTab = "home"; // "home" | "new" | task_id
+
+function isZeroBalanceSnap(sp) {
+  return Boolean(sp && sp.ok && sp.balance != null && Number(sp.balance) <= 0);
+}
 let lastAccountsTrackSig = "";
 let pendingStopAction = null; // { mode: "single", key } | { mode: "all" }
 let editingAccounts = [];
@@ -4124,6 +4712,12 @@ function selectReqTab(tabId) {
       if (t) {
         formReqAcc = t.account_id;
         formReqGpu = t.gpu;
+        formReqAggEnabled = Boolean(t.is_aggregate);
+        if (t.is_aggregate && Array.isArray(t.account_ids)) {
+          formReqAggAccounts = [...t.account_ids];
+        }
+        const aggChk = document.getElementById("chkReqAgg");
+        if (aggChk) aggChk.checked = formReqAggEnabled;
         reqSessionAuto = true;
         document.getElementById("inReqInterval").value = t.interval_sec;
         document.getElementById("inReqSession").value = t.session_name;
@@ -4288,34 +4882,91 @@ function renderRequesterAndAlerts(st) {
   const alerts = st.alerts || [];
   const allSess = st.all_sessions || [];
 
+  const eligibleAccs = accList.filter((a) => !isZeroBalanceSnap(accSnaps[a.id]));
   if (!reqFormInitialized && accList.length) {
     reqFormInitialized = true;
     const savedAcc = s.req_account;
-    formReqAcc = accList.some((a) => a.id === savedAcc) ? savedAcc : accList[0].id;
+    const savedEligible = eligibleAccs.some((a) => a.id === savedAcc);
+    formReqAcc = savedEligible ? savedAcc : (eligibleAccs[0] ? eligibleAccs[0].id : accList[0].id);
     formReqGpu = s.req_gpu || "A100";
+    formReqAggEnabled = Boolean(s.req_agg_enabled);
+    const savedAgg = Array.isArray(s.req_agg_accounts) ? s.req_agg_accounts : [];
+    formReqAggAccounts = savedAgg.filter((id) => eligibleAccs.some((a) => a.id === id));
+    if (formReqAggEnabled && formReqAggAccounts.length < 2 && eligibleAccs.length >= 2) {
+      formReqAggAccounts = eligibleAccs.map((a) => a.id);
+    }
+    const aggChk = document.getElementById("chkReqAgg");
+    if (aggChk) aggChk.checked = formReqAggEnabled;
     const hmChk = document.getElementById("chkReqHighMem");
     if (hmChk) hmChk.checked = Boolean(s.req_high_mem);
     document.getElementById("inReqInterval").value = s.req_interval_sec || 120;
     refreshAutoSessionName(true);
     document.getElementById("selReqMode").value = s.req_mode || "loop";
   }
-  if (accList.length && !accList.some((a) => a.id === formReqAcc)) {
-    formReqAcc = accList[0].id;
+
+  // Always auto-exclude zero-balance accounts from selection
+  formReqAggAccounts = formReqAggAccounts.filter((id) => eligibleAccs.some((a) => a.id === id));
+  if (accList.length && (!accList.some((a) => a.id === formReqAcc) || isZeroBalanceSnap(accSnaps[formReqAcc]))) {
+    if (eligibleAccs.length) {
+      formReqAcc = eligibleAccs[0].id;
+    } else if (!accList.some((a) => a.id === formReqAcc)) {
+      formReqAcc = accList[0].id;
+    }
   }
 
-  // Dynamic account selector tiles (1..5 accounts, masked email on cards)
+  // Dynamic account selector tiles (1..5 accounts, masked email on cards, zero-balance disabled)
   const accChoicesEl = document.getElementById("reqAccChoices");
+  accChoicesEl.classList.toggle("dimmed", formReqAggEnabled);
+  const accHintEl = document.getElementById("reqAccHint");
+  if (accHintEl) {
+    accHintEl.textContent = formReqAggEnabled
+      ? "已开启第 6 项聚合申请，将以聚合勾选的有积分账号同时竞速"
+      : "支持在「⚙ 账号/设置」中增删至最多 5 个账号（无积分账号自动不可选）";
+  }
   accChoicesEl.innerHTML = accList.map((a) => {
     const sp = accSnaps[a.id];
+    const zero = isZeroBalanceSnap(sp);
     const sub = sp && sp.ok
-      ? `余额 ${Number(sp.balance || 0).toFixed(2)} CU · ${sp.active_assignments} 活跃`
+      ? (zero ? "余额 0.00 CU · 无积分不可选" : `余额 ${Number(sp.balance || 0).toFixed(2)} CU · ${sp.active_assignments} 活跃`)
       : (sp && sp.error ? "查询异常" : "查询中...");
     return `
-      <button type="button" class="choice-tile ${a.id === formReqAcc ? "active" : ""}" data-acc="${escapeHtml(a.id)}" onclick="pickReqAcc('${escapeHtml(a.id)}')">
+      <button type="button" class="choice-tile ${!zero && a.id === formReqAcc ? "active" : ""} ${zero ? "zero-bal" : ""}" data-acc="${escapeHtml(a.id)}" ${zero ? "disabled" : ""} onclick="pickReqAcc('${escapeHtml(a.id)}')">
         <span class="ct-main">${escapeHtml(maskEmailInText(a.name))}</span>
         <span class="ct-sub">${escapeHtml(sub)}</span>
       </button>`;
   }).join("");
+
+  // Step 6: Aggregate multi-account race checkboxes (zero-balance accounts disabled & unchecked)
+  const aggChkEl = document.getElementById("chkReqAgg");
+  if (aggChkEl) aggChkEl.checked = formReqAggEnabled;
+  const aggWrap = document.getElementById("reqAggAccChoices");
+  const aggHint = document.getElementById("reqAggCountHint");
+  if (aggWrap) {
+    aggWrap.classList.toggle("hidden", !formReqAggEnabled);
+    aggWrap.innerHTML = accList.map((a) => {
+      const sp = accSnaps[a.id];
+      const zero = isZeroBalanceSnap(sp);
+      const checked = !zero && formReqAggAccounts.includes(a.id);
+      const balTxt = sp && sp.ok
+        ? (zero ? "0.00 CU · 无积分" : `${Number(sp.balance || 0).toFixed(2)} CU`)
+        : (sp && sp.error ? "异常" : "查询中");
+      return `
+        <label class="agg-acc-chip ${checked ? "checked" : ""} ${zero ? "disabled" : ""}">
+          <input type="checkbox" ${checked ? "checked" : ""} ${zero ? "disabled" : ""} onchange="toggleReqAggAccount('${escapeHtml(a.id)}', this.checked)" />
+          <span>${escapeHtml(a.short_name || a.id)}</span>
+          <span class="agg-acc-sub">(${escapeHtml(balTxt)})</span>
+        </label>`;
+    }).join("");
+  }
+  if (aggHint) {
+    if (!formReqAggEnabled) {
+      aggHint.textContent = "未启用";
+    } else if (eligibleAccs.length < 2) {
+      aggHint.textContent = `当前仅 ${eligibleAccs.length} 个有积分账号，聚合需至少 2 个`;
+    } else {
+      aggHint.textContent = `已选 ${formReqAggAccounts.length}/${eligibleAccs.length} 个有积分账号并发抢卡`;
+    }
+  }
   syncReqChoiceUI();
 
   // Voice & Notify switches
@@ -4440,7 +5091,7 @@ function renderRequesterAndAlerts(st) {
     fb.textContent = "可编辑配置";
     fb.className = "badge blue";
     btnAdd.disabled = false;
-    btnAdd.textContent = "▶ 开始申请";
+    btnAdd.textContent = formReqAggEnabled ? "⚡ 开始聚合申请" : "▶ 开始申请";
 
     document.getElementById("tdTitle").textContent = "待启动的新任务";
     const pb = document.getElementById("tdPhaseBadge");
@@ -4468,7 +5119,7 @@ function renderRequesterAndAlerts(st) {
       fb.textContent = cur.active ? "运行中" : pTxt;
       fb.className = pCls;
       btnAdd.disabled = false;
-      btnAdd.textContent = "＋ 用当前配置再新开一卡";
+      btnAdd.textContent = formReqAggEnabled ? "⚡ 用当前配置再开聚合申请" : "＋ 用当前配置再新开一卡";
 
       document.getElementById("tdTitle").textContent = `${cur.account_short} · ${gDisp} 申请任务`;
       const pb = document.getElementById("tdPhaseBadge");
@@ -4554,11 +5205,29 @@ function renderRequesterAndAlerts(st) {
 }
 
 function pickReqAcc(aid) {
+  const sp = latestState && latestState.accounts && latestState.accounts[aid];
+  if (isZeroBalanceSnap(sp)) {
+    showToast("该账号当前无可用积分 (0.00 CU)，不可选中");
+    return;
+  }
   formReqAcc = aid;
   if (activeReqTab === "new" && reqSessionAuto) {
     refreshAutoSessionName(true);
   }
   syncReqChoiceUI();
+}
+
+function toggleReqAggAccount(aid, checked) {
+  const sp = latestState && latestState.accounts && latestState.accounts[aid];
+  if (isZeroBalanceSnap(sp)) {
+    formReqAggAccounts = formReqAggAccounts.filter((x) => x !== aid);
+    showToast("无积分账号不能参与聚合申请");
+  } else if (checked) {
+    if (!formReqAggAccounts.includes(aid)) formReqAggAccounts.push(aid);
+  } else {
+    formReqAggAccounts = formReqAggAccounts.filter((x) => x !== aid);
+  }
+  if (latestState) renderRequesterAndAlerts(latestState);
 }
 
 async function stopReqTask(tid) {
@@ -4994,10 +5663,36 @@ document.getElementById("chkNotify").onchange = (e) => apiPost("/api/alerts/conf
 document.getElementById("btnTestAcq").onclick = () => apiPost("/api/alerts/test", { kind: "acquired", account_id: formReqAcc, gpu: formReqGpu }).then(pollNow);
 document.getElementById("btnTestRel").onclick = () => apiPost("/api/alerts/test", { kind: "released", account_id: formReqAcc, gpu: formReqGpu }).then(pollNow);
 
+document.getElementById("chkReqAgg").onchange = (e) => {
+  formReqAggEnabled = Boolean(e.target.checked);
+  if (formReqAggEnabled && latestState) {
+    const s = latestState.settings || {};
+    const accList = (s.accounts || []).filter((a) => a.enabled !== false);
+    const accSnaps = latestState.accounts || {};
+    const eligible = accList.filter((a) => !isZeroBalanceSnap(accSnaps[a.id]));
+    formReqAggAccounts = formReqAggAccounts.filter((id) => eligible.some((a) => a.id === id));
+    if (formReqAggAccounts.length < 2) {
+      formReqAggAccounts = eligible.map((a) => a.id);
+    }
+  }
+  if (latestState) renderRequesterAndAlerts(latestState);
+};
+
 document.getElementById("btnReqAdd").onclick = async () => {
   const intervalSec = Math.max(15, Math.min(3600, Number(document.getElementById("inReqInterval").value) || 120));
   document.getElementById("inReqInterval").value = intervalSec;
   const hmChk = document.getElementById("chkReqHighMem");
+  const accSnaps = (latestState && latestState.accounts) || {};
+  if (formReqAggEnabled) {
+    formReqAggAccounts = formReqAggAccounts.filter((id) => !isZeroBalanceSnap(accSnaps[id]));
+    if (formReqAggAccounts.length < 2) {
+      showToast("聚合申请请至少选择 2 个有积分的启用账号");
+      return;
+    }
+  } else if (isZeroBalanceSnap(accSnaps[formReqAcc])) {
+    showToast("当前选中账号无可用积分 (0.00 CU)，请切换有积分账号");
+    return;
+  }
   const sessEl = document.getElementById("inReqSession");
   const curVal = (sessEl.value || "").trim();
   if (reqSessionAuto || !curVal || AUTO_TS_NAME_RE.test(curVal)) {
@@ -5010,12 +5705,14 @@ document.getElementById("btnReqAdd").onclick = async () => {
     interval_sec: intervalSec,
     session_name: sessEl.value,
     mode: document.getElementById("selReqMode").value,
+    aggregate: formReqAggEnabled,
+    account_ids: formReqAggEnabled ? formReqAggAccounts : undefined,
   });
   if (res && res.ok) {
     sessEl.value = res.session_name;
     reqSessionAuto = true;
     activeReqTab = res.task_id;
-    showToast(`已创建标签并启动抢卡 (${res.session_name})`);
+    showToast(res.is_aggregate ? `已创建聚合竞速任务 (${res.session_name})` : `已创建标签并启动抢卡 (${res.session_name})`);
   } else {
     showToast((res && res.message) || "启动失败");
   }
