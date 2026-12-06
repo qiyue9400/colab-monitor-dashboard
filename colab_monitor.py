@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Colab Pro Multi-Account & Multi-GPU Real-Time Dashboard — White Liquid Glass v5.2.
+"""Colab Pro Multi-Account & Multi-GPU Real-Time Dashboard — White Liquid Glass v5.3.
 
 Features:
   - Dynamic 1–5 Colab Pro accounts management (OAuth2 / ADC, add/edit/enable/remove)
@@ -45,10 +45,12 @@ from pathlib import Path
 import webview
 
 APP_TITLE = "Colab Pro 算力监控看板"
-APP_VERSION = "5.2"
+APP_VERSION = "5.3"
 WINDOW_TITLE = f"{APP_TITLE} · {APP_VERSION}"
 MUTEX_NAME = "Local\\ColabProMonitorDashboard_SingleInstance_v2"
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+RELEASE_CONFIRM_MISSES = 2
+FAST_RECHECK_SEC = 4.0
 ACCELERATOR_SPECS: dict[str, dict] = {
     "H100": {"kind": "gpu", "label": "H100", "vram": "80G", "high_mem": "optional", "voice": "H100 显卡"},
     "G4":   {"kind": "gpu", "label": "PRO 6000", "vram": "96G", "high_mem": "optional", "voice": "PRO 6000 显卡"},
@@ -650,6 +652,10 @@ class AccountSnapshot:
     sessions: list[SessionInfo] = field(default_factory=list)
     error: str = ""
     updated_at: str = ""
+    sessions_ok: bool = False
+    stale: bool = False
+    stale_reason: str = ""
+    consecutive_errors: int = 0
 
     def to_dict(self) -> dict:
         return {
@@ -665,7 +671,31 @@ class AccountSnapshot:
             "sessions": [s.to_dict() for s in self.sessions],
             "error": self.error,
             "updated_at": self.updated_at,
+            "sessions_ok": self.sessions_ok,
+            "stale": self.stale,
+            "stale_reason": self.stale_reason,
+            "consecutive_errors": self.consecutive_errors,
         }
+
+    def clone(self) -> "AccountSnapshot":
+        return AccountSnapshot(
+            account_id=self.account_id,
+            title=self.title,
+            short_name=self.short_name,
+            auth_type=self.auth_type,
+            enabled=self.enabled,
+            ok=self.ok,
+            balance=self.balance,
+            usage_rate=self.usage_rate,
+            active_assignments=self.active_assignments,
+            sessions=[SessionInfo(**asdict(s)) for s in self.sessions],
+            error=self.error,
+            updated_at=self.updated_at,
+            sessions_ok=self.sessions_ok,
+            stale=self.stale,
+            stale_reason=self.stale_reason,
+            consecutive_errors=self.consecutive_errors,
+        )
 
 
 class UsageLedger:
@@ -796,26 +826,31 @@ class UsageLedger:
                     rec["credits_used"] = round(max(est_cu, obs_cu or 0.0), 3)
                     rec["credits_mode"] = "est"
 
-            for rec in self.records:
-                if rec.get("account_id") == acc_id and rec.get("status") == "running":
-                    if rec["endpoint"] not in active_eps:
-                        rec["status"] = "ended"
-                        rec["end_ts"] = now
-                        dur = max(0.0, now - float(rec["start_ts"]))
-                        rec["duration_sec"] = int(round(dur))
-                        if snap.balance is not None:
-                            rec["last_balance"] = snap.balance
-                        est_cu = float(rec["rate_per_hr"] or 0.0) * (dur / 3600.0)
-                        if rec.get("start_balance") is not None and rec.get("last_balance") is not None:
-                            diff = max(0.0, float(rec["start_balance"]) - float(rec["last_balance"]))
-                            if diff > 0:
-                                rec["credits_used"] = round(diff, 3)
-                                rec["credits_mode"] = "actual"
+            billing_still_active = (
+                snap.active_assignments > len(snap.sessions)
+                or (len(snap.sessions) == 0 and (snap.usage_rate or 0.0) > 0.01)
+            )
+            if snap.sessions_ok and not snap.stale and not billing_still_active:
+                for rec in self.records:
+                    if rec.get("account_id") == acc_id and rec.get("status") == "running":
+                        if rec["endpoint"] not in active_eps:
+                            rec["status"] = "ended"
+                            rec["end_ts"] = now
+                            dur = max(0.0, now - float(rec["start_ts"]))
+                            rec["duration_sec"] = int(round(dur))
+                            if snap.balance is not None:
+                                rec["last_balance"] = snap.balance
+                            est_cu = float(rec["rate_per_hr"] or 0.0) * (dur / 3600.0)
+                            if rec.get("start_balance") is not None and rec.get("last_balance") is not None:
+                                diff = max(0.0, float(rec["start_balance"]) - float(rec["last_balance"]))
+                                if diff > 0:
+                                    rec["credits_used"] = round(diff, 3)
+                                    rec["credits_mode"] = "actual"
+                                else:
+                                    rec["credits_used"] = round(est_cu, 3)
                             else:
                                 rec["credits_used"] = round(est_cu, 3)
-                        else:
-                            rec["credits_used"] = round(est_cu, 3)
-                        changed = True
+                            changed = True
 
         if changed:
             self._save()
@@ -1003,12 +1038,73 @@ def _extract_error(out: str, err: str, rc: int) -> str:
         return "503 当前暂无空闲显卡"
     if "TooManyAssignmentsError" in combined or "412" in combined:
         return "412 该账号并发会话已达上限"
+    if "No valid default credentials" in combined or "Failed to refresh token" in combined:
+        return "凭据刷新波动（网络抖动或凭据过期）"
     lines = [
         ln.strip()
         for ln in combined.splitlines()
         if ln.strip() and not set(ln.strip()).issubset(set("─┌┐└┘│ "))
     ]
     return (lines[-1] if lines else f"rc={rc}")[:140]
+
+
+_TRANSIENT_CLI_HINTS = (
+    "命令超时",
+    "timeout",
+    "timed out",
+    "ssleof",
+    "sslerror",
+    "ssl:",
+    "unexpected_eof",
+    "eof occurred",
+    "connection",
+    "remotedisconnected",
+    "proxy",
+    "reset by peer",
+    "broken pipe",
+    "max retries",
+    "chunkedencoding",
+    "incompleteread",
+    "temporarily unavailable",
+    "500 ",
+    "502 ",
+    "503 ",
+    "504 ",
+    "429 ",
+    "bad gateway",
+    "gateway timeout",
+    "service unavailable",
+)
+
+
+def _is_transient_cli_error(out: str, err: str, rc: int, is_adc: bool = False) -> bool:
+    if rc in (-1, -2):
+        return True
+    low = (out + "\n" + err).lower()
+    if any(h in low for h in _TRANSIENT_CLI_HINTS) or "failed to refresh" in low:
+        return True
+    # colab-cli swallows SSLEOFError during ADC token refresh into colab.log and prints
+    # "No valid default credentials found..." on stderr with exit(1).
+    if is_adc and "no valid default credentials" in low:
+        return True
+    return False
+
+
+def _sessions_output_has_error(out_s: str, err_s: str) -> bool:
+    """Detect colab-cli's silent auth/network failure where sync_sessions catches SystemExit and returns rc=0."""
+    low = (err_s + "\n" + out_s).lower()
+    for pat in (
+        "no valid default credentials",
+        "failed to refresh",
+        "traceback (most recent call last)",
+        "ssleoferror",
+        "connectionerror",
+        "proxyerror",
+        "maxretryerror",
+    ):
+        if pat in low:
+            return True
+    return False
 
 
 def _parse_sessions_output(account_id: str, account_short: str, out_s: str) -> list[SessionInfo]:
@@ -1033,14 +1129,16 @@ def _parse_sessions_output(account_id: str, account_short: str, out_s: str) -> l
     return sessions
 
 
-def fetch_account_snapshot(cfg: dict, acc: dict) -> AccountSnapshot:
+def fetch_account_snapshot(cfg: dict, acc: dict, stagger_sec: float = 0.0) -> AccountSnapshot:
     acc_id = acc["id"]
     short = str(acc.get("short_name") or acc_id)
+    auth_type = str(acc.get("auth_type", "adc"))
+    is_adc = auth_type.lower() == "adc"
     snap = AccountSnapshot(
         account_id=acc_id,
         title=_account_title(acc),
         short_name=short,
-        auth_type=str(acc.get("auth_type", "adc")),
+        auth_type=auth_type,
         enabled=bool(acc.get("enabled", True)),
         updated_at=datetime.now().strftime("%H:%M:%S"),
     )
@@ -1053,24 +1151,50 @@ def fetch_account_snapshot(cfg: dict, acc: dict) -> AccountSnapshot:
         snap.error = err_msg
         return snap
 
-    def _run_with_retry(subcmd: str) -> tuple[int, str, str]:
+    if stagger_sec > 0:
+        time.sleep(stagger_sec)
+
+    def _run_with_retry(subcmd: str, initial_delay: float = 0.0, max_attempts: int = 3) -> tuple[int, str, str]:
+        if initial_delay > 0:
+            time.sleep(initial_delay)
         rc, out, err = -1, "", ""
-        for _ in range(2):
+        for attempt in range(max_attempts):
             rc, out, err = _run_cli(prefix + [subcmd], env_extra=env_extra, timeout=14)
-            if rc == 0:
+            silent_sess_err = (subcmd == "sessions" and rc == 0 and _sessions_output_has_error(out, err))
+            if rc == 0 and not silent_sess_err:
                 break
-            if "SSLEOF" not in (out + err) and "Connection" not in (out + err):
-                break
+            if silent_sess_err:
+                rc = -2
+            if attempt + 1 < max_attempts and _is_transient_cli_error(out, err, rc, is_adc=is_adc):
+                time.sleep(0.45 * (attempt + 1) + random.uniform(0.05, 0.25))
+                continue
+            break
         return rc, out, err
 
+    # Slightly stagger ADC sessions call so usage & sessions don't burst oauth2 /token at the exact same ms
+    sess_delay = 0.14 if is_adc else 0.0
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
-        fu = ex.submit(_run_with_retry, "usage")
-        fs = ex.submit(_run_with_retry, "sessions")
+        fu = ex.submit(_run_with_retry, "usage", 0.0, 3)
+        fs = ex.submit(_run_with_retry, "sessions", sess_delay, 3)
         rc_u, out_u, err_u = fu.result()
         rc_s, out_s, err_s = fs.result()
 
+    def _eval_sessions(rc_val: int, out_val: str, err_val: str) -> tuple[bool, list[SessionInfo], str]:
+        if rc_val != 0 or _sessions_output_has_error(out_val, err_val):
+            return False, [], f"sessions 失败: {_extract_error(out_val, err_val, rc_val)}"
+        parsed = _parse_sessions_output(acc_id, short, out_val)
+        low_out = out_val.lower()
+        if parsed or ("no active session" in low_out) or ("no session" in low_out):
+            return True, parsed, ""
+        return False, [], f"sessions 输出异常: {_extract_error(out_val, err_val, rc_val)}"
+
+    sess_ok, parsed_sessions, sess_err = _eval_sessions(rc_s, out_s, err_s)
+
     if rc_u != 0:
         snap.error = f"usage 失败: {_extract_error(out_u, err_u, rc_u)}"
+        if sess_ok:
+            snap.sessions = parsed_sessions
+            snap.sessions_ok = True
         return snap
 
     m_bal = re.search(r"Current balance:\s*([0-9.]+)", out_u)
@@ -1080,10 +1204,35 @@ def fetch_account_snapshot(cfg: dict, acc: dict) -> AccountSnapshot:
     snap.usage_rate = float(m_rate.group(1)) if m_rate else None
     snap.active_assignments = int(m_act.group(1)) if m_act else 0
 
-    if rc_s == 0:
-        snap.sessions = _parse_sessions_output(acc_id, short, out_s)
-    else:
-        snap.error = f"sessions 失败: {_extract_error(out_s, err_s, rc_s)}"
+    def _contradicts_billing(s_list: list[SessionInfo]) -> bool:
+        return (
+            snap.active_assignments > len(s_list)
+            or (len(s_list) == 0 and (snap.usage_rate or 0.0) > 0.01)
+        )
+
+    # Cross-check: if usage shows active billing/assignments while sessions failed or missed them,
+    # do one extra confirmation retry of sessions before marking sessions_ok=False.
+    if (not sess_ok or _contradicts_billing(parsed_sessions)) and (
+        snap.active_assignments > 0 or (snap.usage_rate or 0.0) > 0.01
+    ):
+        rc_s2, out_s2, err_s2 = _run_with_retry("sessions", initial_delay=0.65, max_attempts=2)
+        sess_ok2, parsed2, sess_err2 = _eval_sessions(rc_s2, out_s2, err_s2)
+        if sess_ok2 and not _contradicts_billing(parsed2):
+            sess_ok, parsed_sessions, sess_err = sess_ok2, parsed2, ""
+        else:
+            sess_ok = False
+            if parsed2 and len(parsed2) > len(parsed_sessions):
+                parsed_sessions = parsed2
+            sess_err = sess_err2 or sess_err or "计费仍活跃但会话列表同步波动，等待重连校验"
+
+    if sess_ok and _contradicts_billing(parsed_sessions):
+        sess_ok = False
+        sess_err = sess_err or "计费仍活跃但会话列表同步波动，等待重连校验"
+
+    snap.sessions = parsed_sessions
+    snap.sessions_ok = sess_ok
+    if not sess_ok:
+        snap.error = sess_err or "会话列表同步波动"
 
     snap.ok = True
     snap.updated_at = datetime.now().strftime("%H:%M:%S")
@@ -2643,7 +2792,13 @@ class MonitorBackend:
             )
 
         self._seen_accounts: set[str] = set()
-        self._known_sessions: dict[str, dict[str, dict]] = {}
+        self._known_sessions: dict[str, dict[str, SessionInfo]] = {}
+        self._last_good_snaps: dict[str, AccountSnapshot] = {}
+        self._acc_fail_streak: dict[str, int] = {}
+        self._missing_session_streaks: dict[str, dict[str, int]] = {}
+        self._manually_stopped_eps: dict[str, float] = {}
+        self._pending_confirm_needed: bool = False
+        self._telemetry_session_key: str | None = None
         self._dedup_acquired: dict[str, float] = {}
         self._dedup_released: dict[str, float] = {}
 
@@ -2795,34 +2950,164 @@ class MonitorBackend:
             self.selected_session_key = f"{account_id}:{session_name}"
         self.trigger_refresh()
 
-    def _check_session_transitions(self, snap: AccountSnapshot) -> None:
-        if not snap.ok:
-            return
-        acc_id = snap.account_id
-        cur_map = {
-            s.endpoint: {"account_id": acc_id, "name": s.name, "hardware": s.hardware, "endpoint": s.endpoint}
-            for s in snap.sessions
-        }
-        acquired_events = []
-        released_events = []
+    def _mark_manual_stop(self, sess: SessionInfo) -> None:
+        now = time.time()
         with self.lock:
-            if acc_id not in self._seen_accounts:
-                self._seen_accounts.add(acc_id)
-                self._known_sessions[acc_id] = cur_map
-                return
-            prev_map = self._known_sessions.get(acc_id, {})
-            for ep, info in cur_map.items():
-                if ep not in prev_map:
-                    acquired_events.append(info)
-            for ep, info in prev_map.items():
-                if ep not in cur_map:
-                    released_events.append(info)
-            self._known_sessions[acc_id] = cur_map
+            expired = [ep for ep, ts in self._manually_stopped_eps.items() if now - ts > 180.0]
+            for ep in expired:
+                self._manually_stopped_eps.pop(ep, None)
+            if sess.endpoint:
+                self._manually_stopped_eps[sess.endpoint] = now
+                self._missing_session_streaks.get(sess.account_id, {}).pop(sess.endpoint, None)
 
-        for info in acquired_events:
-            self._emit_acquired_alert(info["account_id"], info["name"], info["hardware"], endpoint=info["endpoint"])
-        for info in released_events:
-            self._emit_released_alert(info["account_id"], info["name"], info["hardware"], endpoint=info["endpoint"])
+    def _reconcile_account_snapshot(
+        self, raw: AccountSnapshot
+    ) -> tuple[AccountSnapshot, list[SessionInfo], list[SessionInfo], bool]:
+        """Stabilize raw account snapshot against transient connection blips and debounce GPU releases.
+
+        Returns (effective_snap, acquired_events, released_events, need_fast_recheck).
+        """
+        acc_id = raw.account_id
+        acquired_events: list[SessionInfo] = []
+        released_events: list[SessionInfo] = []
+        need_fast_recheck = False
+        now = time.time()
+
+        with self.lock:
+            # Purge expired manual-stop markers
+            expired = [ep for ep, ts in self._manually_stopped_eps.items() if now - ts > 180.0]
+            for ep in expired:
+                self._manually_stopped_eps.pop(ep, None)
+
+            if not raw.enabled:
+                self._acc_fail_streak.pop(acc_id, None)
+                self._missing_session_streaks.pop(acc_id, None)
+                self._known_sessions.pop(acc_id, None)
+                self._last_good_snaps.pop(acc_id, None)
+                self._seen_accounts.discard(acc_id)
+                return raw, acquired_events, released_events, False
+
+            prev_good = self._last_good_snaps.get(acc_id)
+            prev_known = self._known_sessions.get(acc_id, {})
+
+            # Case 1: Both usage AND sessions succeeded cleanly (authoritative snapshot)
+            if raw.ok and raw.sessions_ok:
+                self._acc_fail_streak[acc_id] = 0
+                cur_map = {s.endpoint: s for s in raw.sessions}
+                miss_map = self._missing_session_streaks.setdefault(acc_id, {})
+
+                if acc_id not in self._seen_accounts:
+                    self._seen_accounts.add(acc_id)
+                    self._known_sessions[acc_id] = dict(cur_map)
+                    miss_map.clear()
+                    self._last_good_snaps[acc_id] = raw.clone()
+                    return raw, acquired_events, released_events, False
+
+                for ep, sess in cur_map.items():
+                    miss_map.pop(ep, None)
+                    if ep not in prev_known:
+                        acquired_events.append(sess)
+
+                held_sessions: list[SessionInfo] = []
+                new_known = dict(cur_map)
+                billing_active = (
+                    raw.active_assignments > len(cur_map)
+                    or (len(cur_map) == 0 and (raw.usage_rate or 0.0) > 0.01)
+                )
+
+                for ep, prev_sess in prev_known.items():
+                    if ep in cur_map:
+                        continue
+                    if ep in self._manually_stopped_eps:
+                        miss_map.pop(ep, None)
+                        self._manually_stopped_eps.pop(ep, None)
+                        continue
+                    if billing_active:
+                        # Billing/assignments still active: never treat as released
+                        held_sessions.append(prev_sess)
+                        new_known[ep] = prev_sess
+                        need_fast_recheck = True
+                        continue
+                    misses = miss_map.get(ep, 0) + 1
+                    miss_map[ep] = misses
+                    if misses < RELEASE_CONFIRM_MISSES:
+                        held_sessions.append(prev_sess)
+                        new_known[ep] = prev_sess
+                        need_fast_recheck = True
+                    else:
+                        miss_map.pop(ep, None)
+                        released_events.append(prev_sess)
+
+                self._known_sessions[acc_id] = new_known
+                if held_sessions:
+                    eff = raw.clone()
+                    eff.sessions = list(raw.sessions) + held_sessions
+                    eff.sessions_ok = False
+                    eff.stale = True
+                    eff.stale_reason = (
+                        "计费仍活跃，正在重新同步会话列表..."
+                        if billing_active
+                        else "检测到短暂离线波动，正在二次确认..."
+                    )
+                    # Keep fresh balance/rate while preserving active sessions in last_good
+                    lg = eff.clone()
+                    lg.stale = False
+                    lg.stale_reason = ""
+                    self._last_good_snaps[acc_id] = lg
+                    return eff, acquired_events, released_events, need_fast_recheck
+
+                self._last_good_snaps[acc_id] = raw.clone()
+                return raw, acquired_events, released_events, False
+
+            # Case 2: usage succeeded, but sessions failed or contradicted active billing
+            if raw.ok and not raw.sessions_ok:
+                streak = self._acc_fail_streak.get(acc_id, 0) + 1
+                self._acc_fail_streak[acc_id] = streak
+                eff = raw.clone()
+                carried = list(prev_known.values()) if prev_known else (
+                    list(prev_good.sessions) if (prev_good and prev_good.sessions) else []
+                )
+                if carried:
+                    # Merge any newly parsed sessions with carried-forward ones (dedup by endpoint)
+                    merged_by_ep = {s.endpoint: s for s in carried}
+                    for s in raw.sessions:
+                        merged_by_ep[s.endpoint] = s
+                    eff.sessions = list(merged_by_ep.values())
+                eff.sessions_ok = False
+                eff.stale = True
+                eff.consecutive_errors = streak
+                eff.stale_reason = raw.error or "会话查询短暂波动，已保留在线状态并自动重连"
+                has_active_gpu = bool(eff.sessions) or raw.active_assignments > 0 or (raw.usage_rate or 0.0) > 0.01
+                need_fast_recheck = has_active_gpu and (streak <= 2)
+                # Keep fresh balance/rate in last_good while preserving sessions
+                lg = eff.clone()
+                lg.stale = False
+                lg.stale_reason = ""
+                lg.consecutive_errors = 0
+                self._last_good_snaps[acc_id] = lg
+                return eff, acquired_events, released_events, need_fast_recheck
+
+            # Case 3: usage failed (transient proxy/TLS/timeout error)
+            streak = self._acc_fail_streak.get(acc_id, 0) + 1
+            self._acc_fail_streak[acc_id] = streak
+            if prev_good is not None:
+                eff = prev_good.clone()
+                if prev_known:
+                    eff.sessions = list(prev_known.values())
+                elif raw.sessions_ok and raw.sessions:
+                    eff.sessions = list(raw.sessions)
+                eff.ok = True
+                eff.sessions_ok = False
+                eff.stale = True
+                eff.consecutive_errors = streak
+                eff.error = raw.error
+                eff.stale_reason = raw.error or "连接短暂波动，已保留上次状态并自动重连"
+                need_fast_recheck = (streak == 1) and bool(eff.sessions)
+                return eff, acquired_events, released_events, need_fast_recheck
+
+            eff = raw.clone()
+            eff.consecutive_errors = streak
+            return eff, acquired_events, released_events, False
 
     def _loop(self) -> None:
         time.sleep(0.35)
@@ -2832,14 +3117,18 @@ class MonitorBackend:
                 interval = max(8, int(self.cfg.get("refresh_sec", 20)))
             if not paused:
                 self._do_refresh()
+            with self.lock:
+                fast_recheck = self._pending_confirm_needed
+                self._pending_confirm_needed = False
+            wait_sec = min(float(interval), FAST_RECHECK_SEC) if fast_recheck else float(interval)
             self._wake_event.clear()
-            self._wake_event.wait(timeout=interval)
+            self._wake_event.wait(timeout=wait_sec)
 
-    def _apply_partial_account(self, snap: AccountSnapshot, account_order: list[str]) -> None:
-        self._check_session_transitions(snap)
+    def _apply_partial_account(self, raw_snap: AccountSnapshot, account_order: list[str]) -> tuple[AccountSnapshot, bool]:
+        eff_snap, acquired_events, released_events, need_fast = self._reconcile_account_snapshot(raw_snap)
         with self.lock:
-            self.latest_snaps[snap.account_id] = snap
-            self.state["accounts"][snap.account_id] = snap.to_dict()
+            self.latest_snaps[eff_snap.account_id] = eff_snap
+            self.state["accounts"][eff_snap.account_id] = eff_snap.to_dict()
             all_sess: list[SessionInfo] = []
             for aid in account_order:
                 sp = self.latest_snaps.get(aid)
@@ -2848,6 +3137,11 @@ class MonitorBackend:
             self.sessions_by_key = {s.key: s for s in all_sess}
             self.state["all_sessions"] = [s.to_dict() for s in all_sess]
             self.state["updated_at"] = datetime.now().strftime("%H:%M:%S")
+        for s in acquired_events:
+            self._emit_acquired_alert(s.account_id, s.name, s.hardware, endpoint=s.endpoint)
+        for s in released_events:
+            self._emit_released_alert(s.account_id, s.name, s.hardware, endpoint=s.endpoint)
+        return eff_snap, need_fast
 
     def _do_refresh(self) -> None:
         with self.lock:
@@ -2861,27 +3155,43 @@ class MonitorBackend:
             enabled_accs = [a for a in accs if a.get("enabled", True)]
             account_order = [a["id"] for a in accs]
             self.state["account_order"] = account_order
-            # Remove deleted accounts from live map
+            # Remove deleted accounts from live map & stabilization state
             for stale in list(self.state["accounts"].keys()):
                 if stale not in account_order:
                     self.state["accounts"].pop(stale, None)
                     self.latest_snaps.pop(stale, None)
+                    self._last_good_snaps.pop(stale, None)
+                    self._acc_fail_streak.pop(stale, None)
+                    self._missing_session_streaks.pop(stale, None)
+                    self._known_sessions.pop(stale, None)
+                    self._seen_accounts.discard(stale)
             self.state["status_text"] = f"正在并发同步 {len(enabled_accs)} 个账号状态..."
             prev_key = self.selected_session_key
             log_path = str(cfg_copy.get("log_path") or "auto")
 
         t0 = time.monotonic()
         try:
+            raw_results: dict[str, AccountSnapshot] = {}
             results: dict[str, AccountSnapshot] = {}
+            any_fast_recheck = False
             for a in accs:
                 if not a.get("enabled", True):
                     sp = AccountSnapshot(a["id"], _account_title(a), str(a.get("short_name") or a["id"]), str(a.get("auth_type", "adc")), False, error="已停用")
-                    results[a["id"]] = sp
-                    self._apply_partial_account(sp, account_order)
+                    raw_results[a["id"]] = sp
+                    eff, _ = self._apply_partial_account(sp, account_order)
+                    results[a["id"]] = eff
 
             if enabled_accs:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=min(MAX_ACCOUNTS, len(enabled_accs))) as ex:
-                    fut_map = {ex.submit(fetch_account_snapshot, cfg_copy, a): a for a in enabled_accs}
+                    fut_map = {}
+                    adc_idx = 0
+                    for a in enabled_accs:
+                        # Gently stagger ADC accounts to avoid simultaneous oauth2 /token TLS bursts
+                        stagger = 0.0
+                        if str(a.get("auth_type", "adc")).lower() == "adc":
+                            stagger = adc_idx * 0.18
+                            adc_idx += 1
+                        fut_map[ex.submit(fetch_account_snapshot, cfg_copy, a, stagger)] = a
                     for fut in concurrent.futures.as_completed(fut_map):
                         a = fut_map[fut]
                         aid = a["id"]
@@ -2889,8 +3199,11 @@ class MonitorBackend:
                             snap = fut.result()
                         except Exception as exc:
                             snap = AccountSnapshot(aid, _account_title(a), str(a.get("short_name") or aid), ok=False, error=str(exc))
-                        results[aid] = snap
-                        self._apply_partial_account(snap, account_order)
+                        raw_results[aid] = snap
+                        eff, need_fast = self._apply_partial_account(snap, account_order)
+                        results[aid] = eff
+                        if need_fast:
+                            any_fast_recheck = True
 
             all_sessions: list[SessionInfo] = []
             for aid in account_order:
@@ -2909,27 +3222,45 @@ class MonitorBackend:
 
             now_str = datetime.now().strftime("%H:%M:%S")
             with self.lock:
+                self._pending_confirm_needed = any_fast_recheck
                 self.selected_session_key = target.key if target else None
                 self.state["selected_session_key"] = self.selected_session_key
                 self.state["history"] = self._history_snapshot(self.selected_session_key)
                 self.state["updated_at"] = now_str
-                ok_snaps = {aid: sp.to_dict() for aid, sp in results.items() if sp.ok}
-                if ok_snaps:
-                    self._save_accounts_cache(ok_snaps, now_str)
+                # Only persist genuinely fresh (non-stale) snapshots to cache
+                fresh_ok_snaps = {
+                    aid: sp.to_dict()
+                    for aid, sp in results.items()
+                    if sp.ok and raw_results.get(aid) and raw_results[aid].ok
+                }
+                if fresh_ok_snaps:
+                    self._save_accounts_cache(fresh_ok_snaps, now_str)
                 if target is None:
                     self.state["telemetry"] = None
+                    self._telemetry_session_key = None
                     self.state["telemetry_error"] = ""
-                    any_ok = any(sp.ok for sp in results.values())
+                    raw_ok_cnt = sum(1 for sp in raw_results.values() if sp.enabled and sp.ok)
+                    any_stale_ok = any(sp.enabled and sp.ok and sp.stale for sp in results.values())
+                    max_err_streak = max((sp.consecutive_errors for sp in results.values() if sp.enabled), default=0)
                     dt = time.monotonic() - t0
-                    self.state["status_level"] = "ok" if any_ok else "err"
-                    self.state["status_text"] = (
-                        f"{len(ok_snaps)}/{len(enabled_accs)} 账号在线 · 当前无运行中的 GPU 会话 ({dt:.1f}s)"
-                        if any_ok
-                        else "账号查询失败，请检查代理或凭据路径"
-                    )
+                    if raw_ok_cnt > 0:
+                        self.state["status_level"] = "warn" if any_stale_ok else "ok"
+                        self.state["status_text"] = (
+                            f"{raw_ok_cnt}/{len(enabled_accs)} 账号在线 · 部分账号连接波动重连中 ({dt:.1f}s)"
+                            if any_stale_ok
+                            else f"{raw_ok_cnt}/{len(enabled_accs)} 账号在线 · 当前无运行中的 GPU 会话 ({dt:.1f}s)"
+                        )
+                    elif any_stale_ok and max_err_streak < 3:
+                        self.state["status_level"] = "warn"
+                        self.state["status_text"] = f"连接短暂波动，已保留上次状态并自动重连 ({dt:.1f}s)"
+                    else:
+                        self.state["status_level"] = "err"
+                        self.state["status_text"] = "账号查询失败，请检查代理或凭据路径"
                     self.ledger.update(results, None, None)
                     self.state["ledger"] = self.ledger.payload(accs)
                 else:
+                    if self._telemetry_session_key != target.key:
+                        self.state["telemetry"] = None
                     self.state["status_text"] = f"账号已更新 · 正在采集 {target.label} 遥测..."
 
             if target is not None:
@@ -2939,8 +3270,13 @@ class MonitorBackend:
                 with self.lock:
                     self.state["updated_at"] = now_str
                     self.state["telemetry_error"] = tel_err
+                    target_acc_snap = results.get(target.account_id)
+                    target_stale = bool(target_acc_snap and target_acc_snap.stale)
                     if telemetry:
+                        # Live telemetry proves the remote runtime is alive: clear any pending release miss counter
+                        self._missing_session_streaks.get(target.account_id, {}).pop(target.endpoint, None)
                         self.state["telemetry"] = telemetry
+                        self._telemetry_session_key = target.key
                         gpu = telemetry.get("gpu") or {}
                         ug = gpu.get("util_gpu")
                         mu = gpu.get("mem_used_mib")
@@ -2954,11 +3290,18 @@ class MonitorBackend:
                         hbuf["vram_pct"].append(vram_pct if vram_pct is not None else 0.0)
                         hbuf["power_w"].append(pw if pw is not None else 0.0)
                         hbuf["temp_c"].append(tc if tc is not None else 0.0)
-                        self.state["status_level"] = "ok"
-                        self.state["status_text"] = f"监控正常 · {target.label} ({dt:.1f}s)"
+                        self.state["status_level"] = "warn" if (target_stale and target_acc_snap.consecutive_errors >= 2) else "ok"
+                        self.state["status_text"] = (
+                            f"监控正常 (连接波动校验中) · {target.label} ({dt:.1f}s)"
+                            if target_stale
+                            else f"监控正常 · {target.label} ({dt:.1f}s)"
+                        )
                     else:
                         self.state["status_level"] = "warn"
-                        self.state["status_text"] = tel_err or "遥测超时，下轮自动重试"
+                        if target_stale:
+                            self.state["status_text"] = f"连接短暂波动，已保留上次监控数据并自动重连 ({tel_err or '遥测重试中'})"
+                        else:
+                            self.state["status_text"] = tel_err or "遥测超时，下轮自动重试"
                     self.ledger.update(results, target, telemetry)
                     self.state["history"] = self._history_snapshot(target.key)
                     self.state["ledger"] = self.ledger.payload(accs)
@@ -3097,6 +3440,7 @@ class MonitorBackend:
             return {"ok": False, "message": "未找到对应的活跃会话"}
         ok, msg = stop_remote_session(cfg_copy, sess)
         if ok:
+            self._mark_manual_stop(sess)
             self._emit_released_alert(sess.account_id, sess.name, sess.hardware, endpoint=sess.endpoint)
         self.trigger_refresh()
         return {"ok": ok, "message": msg, "label": sess.label}
@@ -3118,6 +3462,7 @@ class MonitorBackend:
                     ok = False
                 if ok:
                     stopped += 1
+                    self._mark_manual_stop(s)
                     self._emit_released_alert(s.account_id, s.name, s.hardware, endpoint=s.endpoint)
                 else:
                     failed += 1
@@ -3567,7 +3912,7 @@ HTML_UI = r"""<!DOCTYPE html>
     background: rgba(15, 23, 42, 0.055); color: var(--text-2); white-space: nowrap;
   }
   .badge.ok { background: rgba(22, 163, 74, 0.11); color: var(--ios-green); }
-  .badge.burn { background: rgba(217, 119, 6, 0.13); color: var(--ios-amber); }
+  .badge.burn, .badge.warn { background: rgba(217, 119, 6, 0.13); color: var(--ios-amber); }
   .badge.err { background: rgba(225, 29, 72, 0.11); color: var(--ios-red); }
   .badge.blue { background: rgba(0, 122, 255, 0.11); color: var(--ios-blue); }
 
@@ -4914,10 +5259,24 @@ function renderAccountsGrid(st) {
       anyOk = true;
       const b = Number(snap.balance || 0);
       const r = Number(snap.usage_rate || 0);
+      const isStale = Boolean(snap.stale);
+      const errStreak = Number(snap.consecutive_errors || 0);
       totBal += b;
       totRate += r;
-      badgeCls = r > 0 ? "badge burn" : "badge ok";
-      badgeTxt = r > 0 ? `运行中 · ${snap.updated_at}` : `在线 · ${snap.updated_at}`;
+      if (isStale) {
+        if (errStreak >= 3) {
+          badgeCls = "badge err";
+          badgeTxt = `连接中断 · ${snap.updated_at || "--"}`;
+        } else {
+          badgeCls = "badge warn";
+          badgeTxt = (r > 0 || (snap.sessions && snap.sessions.length))
+            ? `波动重连中 · ${snap.updated_at || "--"}`
+            : `同步波动 · ${snap.updated_at || "--"}`;
+        }
+      } else {
+        badgeCls = r > 0 ? "badge burn" : "badge ok";
+        badgeTxt = r > 0 ? `运行中 · ${snap.updated_at}` : `在线 · ${snap.updated_at}`;
+      }
       balTxt = b.toFixed(2);
       rateTxt = `${r.toFixed(2)} /hr`;
       rateCol = r > 0 ? "var(--ios-amber)" : "var(--ios-green)";
@@ -4928,6 +5287,13 @@ function renderAccountsGrid(st) {
           <span class="sess-chip-group ${s.key === selectedKey ? "selected" : ""}" style="padding:3px 10px">
             <span class="sess-chip-lbl" style="padding-right:0" title="点击跳转到该算力实时监控 (${escapeHtml(s.endpoint)})" onclick="jumpToGpuMonitor('${escapeHtml(s.key)}')">${escapeHtml(s.name)} · ${escapeHtml(accelDisplay(s.hardware, /high/i.test(s.shape || "")))}</span>
           </span>`).join("");
+        if (isStale && snap.stale_reason) {
+          sessHtml += `<span class="empty-hint" style="color:var(--ios-amber)" title="${escapeHtml(snap.stale_reason)}">波动校验中</span>`;
+        }
+      } else if (r > 0.01 || Number(snap.active_assignments || 0) > 0) {
+        sessHtml = `<span class="empty-hint" style="color:var(--ios-amber)" title="${escapeHtml(snap.stale_reason || snap.error || "")}">计费进行中，正在重新同步会话列表...</span>`;
+      } else if (isStale && snap.stale_reason) {
+        sessHtml = `<span class="empty-hint" style="color:var(--ios-amber)" title="${escapeHtml(snap.stale_reason)}">网络短暂波动，自动重连中...</span>`;
       } else {
         sessHtml = '<span class="empty-hint">服务端无运行中的会话</span>';
       }
@@ -4936,11 +5302,12 @@ function renderAccountsGrid(st) {
       badgeTxt = "异常";
     }
 
+    const badgeTitle = snap.stale_reason || snap.error || "";
     accCards.push(`
       <article class="glass acc-card">
         <div class="card-head">
           <span class="card-title">${escapeHtml(maskEmailInText(snap.title || aid))}</span>
-          <span class="${badgeCls}">${escapeHtml(badgeTxt)}</span>
+          <span class="${badgeCls}" title="${escapeHtml(badgeTitle)}">${escapeHtml(badgeTxt)}</span>
         </div>
         <div class="balance-row">
           <div><span class="balance-num">${balTxt}</span><span class="balance-unit">CU</span></div>
@@ -4977,7 +5344,7 @@ function renderAccountsGrid(st) {
     : '<option value="">无活跃会话</option>';
   const metaTxt = activeSess
     ? `当前监控: ${activeSess.label} (${activeSess.endpoint})`
-    : "所有账号当前均无运行中的 GPU 会话";
+    : (totRate > 0.01 ? "检测到计费进行中，正在重新同步在线会话..." : "所有账号当前均无运行中的 GPU 会话");
 
   document.getElementById("globalSummaryWrap").innerHTML = `
     <article class="glass acc-card">
@@ -5516,7 +5883,11 @@ function renderState(st) {
     const g = tel.gpu;
     const h = tel.host || {};
     document.getElementById("gpuName").textContent = `GPU · ${g.name}`;
-    document.getElementById("gpuDriver").textContent = `Driver ${g.driver || "--"}`;
+    const drvEl = document.getElementById("gpuDriver");
+    drvEl.textContent = st.telemetry_error
+      ? `Driver ${g.driver || "--"} · 波动重连中`
+      : `Driver ${g.driver || "--"}`;
+    drvEl.title = st.telemetry_error || "";
 
     const ug = g.util_gpu ?? 0;
     const mu = g.mem_used_mib ?? 0, mt = g.mem_total_mib ?? 1;
