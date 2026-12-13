@@ -2,6 +2,13 @@
 
 基于 `google-colab-cli` 与 `pywebview` 的多账号 Google Colab Pro 算力实时监控与并发抢卡桌面看板。
 
+## 下载与使用（Windows 单文件）
+
+前往 [Releases 页面](https://github.com/qiyue9400/colab-monitor-dashboard/releases/latest) 下载最新 Windows 单文件可执行程序（或直接下载 [ColabMonitorDashboard-v5.3-win-x64.exe](https://github.com/qiyue9400/colab-monitor-dashboard/releases/download/v5.3/ColabMonitorDashboard-v5.3-win-x64.exe)），双击直接运行，无需配置 Python 环境。
+
+- 需提前安装并登录 [`colab` CLI](https://github.com/googlecolab/colab-cli)。
+- 首次运行会在 `~/.config/colab-monitor/` 自动生成本机配置与历史账单目录，启动后点击右上角「⚙ 账号/设置」配置 `colab.exe` 路径与账号凭据即可使用。
+
 ## 界面预览
 
 > 以下截图均基于脱敏演示数据生成，不含真实账号信息。
