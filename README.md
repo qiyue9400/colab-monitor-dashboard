@@ -4,7 +4,7 @@
 
 ## 下载与使用（Windows 单文件）
 
-前往 [Releases 页面](https://github.com/qiyue9400/colab-monitor-dashboard/releases/latest) 下载最新 Windows 单文件可执行程序（或直接下载 [ColabMonitorDashboard-v5.3-win-x64.exe](https://github.com/qiyue9400/colab-monitor-dashboard/releases/download/v5.3/ColabMonitorDashboard-v5.3-win-x64.exe)），双击直接运行，无需配置 Python 环境。
+前往 [Releases 页面](https://github.com/qiyue9400/colab-monitor-dashboard/releases/latest) 下载最新 Windows 单文件可执行程序（或直接下载 [ColabMonitorDashboard-v5.4-win-x64.exe](https://github.com/qiyue9400/colab-monitor-dashboard/releases/download/v5.4/ColabMonitorDashboard-v5.4-win-x64.exe)），双击直接运行，无需配置 Python 环境。
 
 - 需提前安装并登录 [`colab` CLI](https://github.com/googlecolab/colab-cli)。
 - 首次运行会在 `~/.config/colab-monitor/` 自动生成本机配置与历史账单目录，启动后点击右上角「⚙ 账号/设置」配置 `colab.exe` 路径与账号凭据即可使用。
@@ -39,6 +39,7 @@
   - 同时支持 `OAuth2` 主号与多个 `ADC`（`authorized_user` JSON 凭据）副号。
   - 实时显示各账号剩余积分（CU）、实时计费速率（CU/hr）、预计续航、活跃会话列表及全局汇总，支持横向滚动与滚轮切换。
   - **网络波动防误判与断联防抖（v5.3）**：内置 ADC 凭据刷新抖动/超时瞬时重试、计费速率与会话列表交叉校验、波动期间自动保活上次在线状态（避免短暂波动时误报“显卡已释放停用”或提前结束账单），以及非手动释放的 2 次连续确认（约 4 秒快速复核）机制。
+  - **闲置自动释放保护（v5.4）**：默认开启，申请到卡后连续 30 分钟无操作（可在「⚙ 账号/设置」开关或调整为 5–720 分钟）自动停止并释放算力。综合判断 GPU 利用率、CPU 负载、Jupyter 非遥测内核状态与活跃时间、训练日志/产物更新、`task_progress.json` 运行状态及本地 `colab-cli` 非遥测操作记录，避免误杀后台训练；执行前做实时复核，断网或连接异常时暂缓释放；剩余 3 分钟弹窗与语音预警，支持一键重置计时。
   - 邮箱隐私脱敏展示：实时监控卡片与算力申请界面自动对邮箱脱敏（如 `use***@gmail`），仅在「账号管理与全局设置」弹窗中显示完整邮箱。
 - **GPU / TPU 实时遥测与训练任务进度面板**
   - 采用独立空闲 Jupyter 内核直连采集（REST + WebSocket），即使主内核正在前台同步执行耗时训练也不会阻塞或超时。

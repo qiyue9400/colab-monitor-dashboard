@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Colab Pro Multi-Account & Multi-GPU Real-Time Dashboard — White Liquid Glass v5.3.
+"""Colab Pro Multi-Account & Multi-GPU Real-Time Dashboard — White Liquid Glass v5.4.
 
 Features:
   - Dynamic 1–5 Colab Pro accounts management (OAuth2 / ADC, add/edit/enable/remove)
   - Concurrent Multi-GPU Auto-Requester (run multiple independent GPU request tasks simultaneously)
+  - Idle GPU Auto-Stop Guard (default 30 min): auto-releases idle GPUs after pre-stop live verification
   - One-click per-GPU & Release-All manual GPU release controls on both Live & Request views
   - Windows Desktop Notification + concise 3x Chinese TTS voice broadcast (no session name)
     for both GPU acquired and GPU released events
@@ -45,12 +46,17 @@ from pathlib import Path
 import webview
 
 APP_TITLE = "Colab Pro 算力监控看板"
-APP_VERSION = "5.3"
+APP_VERSION = "5.4"
 WINDOW_TITLE = f"{APP_TITLE} · {APP_VERSION}"
 MUTEX_NAME = "Local\\ColabProMonitorDashboard_SingleInstance_v2"
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 RELEASE_CONFIRM_MISSES = 2
 FAST_RECHECK_SEC = 4.0
+DEFAULT_AUTO_STOP_IDLE_MINUTES = 30
+AUTO_STOP_WARN_BEFORE_SEC = 180.0
+AUTO_STOP_GPU_BUSY_PCT = 5.0
+AUTO_STOP_CPU_BUSY_PCT = 25.0
+AUTO_STOP_BG_PROBE_SEC = 60.0
 ACCELERATOR_SPECS: dict[str, dict] = {
     "H100": {"kind": "gpu", "label": "H100", "vram": "80G", "high_mem": "optional", "voice": "H100 显卡"},
     "G4":   {"kind": "gpu", "label": "PRO 6000", "vram": "96G", "high_mem": "optional", "voice": "PRO 6000 显卡"},
@@ -267,6 +273,51 @@ def _read_progress():
         "file_mtime": mtime_str,
     }
 
+def _read_activity_signals(chosen_log, progress_info, log_candidates, recent_files):
+    latest_log_mtime = None
+    for fp in ([chosen_log] if chosen_log else []) + list(log_candidates or []):
+        if fp and os.path.isfile(fp):
+            try:
+                mt = float(os.stat(fp).st_mtime)
+                if latest_log_mtime is None or mt > latest_log_mtime:
+                    latest_log_mtime = mt
+            except Exception:
+                pass
+
+    latest_artifact_mtime = None
+    if recent_files:
+        try:
+            latest_artifact_mtime = float(recent_files[0][0])
+        except Exception:
+            latest_artifact_mtime = None
+
+    progress_mtime = None
+    p_path = (progress_info or {}).get("path") if isinstance(progress_info, dict) else ""
+    if p_path and (progress_info or {}).get("found") and os.path.isfile(p_path):
+        try:
+            progress_mtime = float(os.stat(p_path).st_mtime)
+        except Exception:
+            progress_mtime = None
+
+    gpu_procs = None
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader,nounits"],
+            stderr=subprocess.DEVNULL, text=True, timeout=5
+        ).strip()
+        gpu_procs = len([ln for ln in out.splitlines() if ln.strip()]) if out else 0
+    except Exception:
+        gpu_procs = None
+
+    return {
+        "latest_log_mtime": latest_log_mtime,
+        "latest_artifact_mtime": latest_artifact_mtime,
+        "progress_mtime": progress_mtime,
+        "progress_running": bool((progress_info or {}).get("running")),
+        "gpu_procs": gpu_procs,
+    }
+
+
 def _read_logs(requested_log):
     skip_dirs = {
         ".git", ".config", ".cache", ".ipynb_checkpoints", "__pycache__",
@@ -365,7 +416,14 @@ def _read_logs(requested_log):
             "最近产出的结果文件（按时间倒序）：",
         ] + [f"  {z['mtime']}  {z['name']}  ({z['size_kb']} KB)" for z in zips[:8]]
 
-    return {"candidates": ["auto"] + candidates, "chosen": chosen, "tail": tail_lines, "zips": zips}
+    return {
+        "candidates": ["auto"] + candidates,
+        "chosen": chosen,
+        "tail": tail_lines,
+        "zips": zips,
+        "_log_candidates": candidates,
+        "_recent_files": recent_files,
+    }
 
 disk = shutil.disk_usage("/content")
 try:
@@ -377,6 +435,15 @@ try:
     load1, load5, load15 = os.getloadavg()
 except Exception:
     load1 = load5 = load15 = 0.0
+
+_progress_info = _read_progress()
+_logs_raw = _read_logs(__LOG_PATH__)
+_activity_info = _read_activity_signals(
+    _logs_raw.get("chosen", ""),
+    _progress_info,
+    _logs_raw.pop("_log_candidates", []),
+    _logs_raw.pop("_recent_files", []),
+)
 
 payload = {
     "ts": time.time(),
@@ -391,8 +458,9 @@ payload = {
         "loadavg": [round(load1, 2), round(load5, 2), round(load15, 2)],
         "uptime_sec": int(uptime_s),
     },
-    "progress": _read_progress(),
-    "logs": _read_logs(__LOG_PATH__),
+    "progress": _progress_info,
+    "logs": _logs_raw,
+    "activity": _activity_info,
 }
 print("__TELEMETRY_JSON__" + json.dumps(payload, ensure_ascii=False), flush=True)
 """
@@ -507,6 +575,8 @@ def _default_settings() -> dict:
         "log_path": "auto",
         "voice_enabled": True,
         "notify_enabled": True,
+        "auto_stop_idle_enabled": True,
+        "auto_stop_idle_minutes": DEFAULT_AUTO_STOP_IDLE_MINUTES,
         "req_account": "acc1",
         "req_gpu": "A100",
         "req_high_mem": False,
@@ -549,6 +619,14 @@ def _normalize_accounts(raw_list: list) -> list[dict]:
     return out or _default_accounts()
 
 
+def _clamp_idle_minutes(val, default: int = DEFAULT_AUTO_STOP_IDLE_MINUTES) -> int:
+    try:
+        m = int(round(float(val)))
+    except Exception:
+        m = default
+    return max(5, min(720, m))
+
+
 def load_settings() -> dict:
     cfg = _default_settings()
     p = _settings_file()
@@ -571,6 +649,8 @@ def load_settings() -> dict:
                     )
         except Exception:
             pass
+    cfg["auto_stop_idle_enabled"] = bool(cfg.get("auto_stop_idle_enabled", True))
+    cfg["auto_stop_idle_minutes"] = _clamp_idle_minutes(cfg.get("auto_stop_idle_minutes", DEFAULT_AUTO_STOP_IDLE_MINUTES))
     return cfg
 
 
@@ -1780,6 +1860,529 @@ def stop_remote_session(cfg: dict, session: SessionInfo) -> tuple[bool, str]:
     return rc == 0, text or ("已停止并释放 GPU" if rc == 0 else f"停止失败 rc={rc}")
 
 
+def _parse_iso_ts(val: str | None) -> float | None:
+    if not val:
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return float(dt.timestamp())
+    except Exception:
+        return None
+
+
+def _inspect_remote_kernel_activity(
+    cfg: dict, session: SessionInfo, timeout: float = 7.0
+) -> dict:
+    """Inspect non-telemetry Jupyter kernels via REST API.
+
+    Returns dict with keys:
+      has_runtime_info (bool), ok (bool), gone (bool),
+      any_busy (bool), last_activity_ts (float | None), error (str)
+    """
+    info = _load_session_runtime_info(cfg, session)
+    if info is None:
+        return {
+            "has_runtime_info": False,
+            "ok": False,
+            "gone": False,
+            "any_busy": False,
+            "last_activity_ts": None,
+            "error": "",
+        }
+    runtime_url, token, _user_kid = info
+    with _TELEMETRY_KERNEL_LOCK:
+        tel_kid = _TELEMETRY_KERNELS.get(runtime_url)
+    try:
+        kernels = _jupyter_http_json(f"{runtime_url}/api/kernels", token, method="GET", timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return {
+                "has_runtime_info": True,
+                "ok": False,
+                "gone": True,
+                "any_busy": False,
+                "last_activity_ts": None,
+                "error": "远端会话已结束 (404)",
+            }
+        return {
+            "has_runtime_info": True,
+            "ok": False,
+            "gone": False,
+            "any_busy": False,
+            "last_activity_ts": None,
+            "error": f"内核查询 HTTP {exc.code}",
+        }
+    except Exception as exc:
+        return {
+            "has_runtime_info": True,
+            "ok": False,
+            "gone": False,
+            "any_busy": False,
+            "last_activity_ts": None,
+            "error": f"内核查询失败: {exc}",
+        }
+
+    if not isinstance(kernels, list):
+        kernels = []
+    any_busy = False
+    latest_ts: float | None = None
+    for k in kernels:
+        if not isinstance(k, dict):
+            continue
+        kid = str(k.get("id") or "")
+        if tel_kid and kid == tel_kid:
+            continue
+        st = str(k.get("execution_state") or "").lower()
+        if st == "busy":
+            any_busy = True
+        ts = _parse_iso_ts(k.get("last_activity"))
+        if ts is not None and (latest_ts is None or ts > latest_ts):
+            latest_ts = ts
+    return {
+        "has_runtime_info": True,
+        "ok": True,
+        "gone": False,
+        "any_busy": any_busy,
+        "last_activity_ts": latest_ts,
+        "error": "",
+    }
+
+
+_CLI_HISTORY_CACHE_LOCK = threading.Lock()
+_CLI_HISTORY_CACHE: dict[str, tuple[int, float, float | None, str]] = {}
+
+
+def _cli_history_dir() -> Path:
+    return Path.home() / ".config" / "colab-cli" / "history"
+
+
+def _read_cli_history_activity(
+    session_name: str, history_dir: Path | None = None
+) -> tuple[float | None, str]:
+    """Read latest non-telemetry user action timestamp from colab-cli history JSONL."""
+    safe_name = os.path.basename(str(session_name or "").strip())
+    if not safe_name:
+        return None, ""
+    base = history_dir if history_dir is not None else _cli_history_dir()
+    fp = base / f"{safe_name}.jsonl"
+    if not fp.is_file():
+        return None, ""
+    try:
+        st = fp.stat()
+        sig_size = int(st.st_size)
+        sig_mtime = float(st.st_mtime)
+    except Exception:
+        return None, ""
+
+    cache_key = str(fp)
+    with _CLI_HISTORY_CACHE_LOCK:
+        cached = _CLI_HISTORY_CACHE.get(cache_key)
+        if cached and cached[0] == sig_size and cached[1] == sig_mtime:
+            return cached[2], cached[3]
+
+    latest_ts: float | None = None
+    latest_reason = ""
+    op_map = {
+        "upload": "CLI 上传文件",
+        "download": "CLI 下载文件",
+        "ls": "CLI 查看文件",
+        "rm": "CLI 删除文件",
+        "edit": "CLI 编辑文件",
+    }
+    try:
+        with fp.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                et = str(obj.get("event_type") or "")
+                if et == "execution":
+                    code = str(obj.get("code") or "")
+                    if "__TELEMETRY_JSON__" in code:
+                        continue
+                    reason = "CLI 执行代码"
+                elif et == "file_operation":
+                    op = str(obj.get("op") or "").lower()
+                    reason = op_map.get(op, "CLI 文件操作")
+                else:
+                    continue
+                ts = _parse_iso_ts(obj.get("timestamp"))
+                if ts is not None and (latest_ts is None or ts > latest_ts):
+                    latest_ts = ts
+                    latest_reason = reason
+    except Exception:
+        return None, ""
+
+    with _CLI_HISTORY_CACHE_LOCK:
+        _CLI_HISTORY_CACHE[cache_key] = (sig_size, sig_mtime, latest_ts, latest_reason)
+    return latest_ts, latest_reason
+
+
+class IdleAutoStopTracker:
+    """Tracks per-session idleness and guards against stopping active training or blind offline stops."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[str, dict] = {}
+        self._last_auto_stop_info: dict | None = None
+
+    @staticmethod
+    def _track_id(session: SessionInfo) -> str:
+        return session.endpoint if session.endpoint else f"key:{session.key}"
+
+    def _new_entry(self, session: SessionInfo, now: float, reason: str) -> dict:
+        return {
+            "track_id": self._track_id(session),
+            "session_key": session.key,
+            "endpoint": session.endpoint,
+            "account_id": session.account_id,
+            "account_short": session.account_short,
+            "name": session.name,
+            "hardware": session.hardware,
+            "first_seen_ts": now,
+            "last_active_ts": now,
+            "last_active_reason": reason,
+            "seen_log_mtime": None,
+            "seen_artifact_mtime": None,
+            "seen_progress_mtime": None,
+            "last_probe_ts": 0.0,
+            "last_verify_ok": False,
+            "last_verify_ts": 0.0,
+            "last_gpu_util": None,
+            "last_cpu_pct": None,
+            "last_kernel_busy": False,
+            "warned": False,
+            "stopping": False,
+            "blocked_reason": "",
+            "triggered_stop": False,
+        }
+
+    def note_acquired(
+        self,
+        account_id: str,
+        account_short: str,
+        session_name: str,
+        hardware: str,
+        endpoint: str = "",
+        now: float | None = None,
+    ) -> None:
+        ts = time.time() if now is None else float(now)
+        sess = SessionInfo(account_id, account_short, session_name, endpoint, hardware, "", "")
+        tid = self._track_id(sess)
+        with self._lock:
+            entry = self._entries.get(tid)
+            if entry is None:
+                entry = self._new_entry(sess, ts, "刚申请上线")
+                self._entries[tid] = entry
+            else:
+                entry["session_key"] = sess.key
+                entry["last_active_ts"] = ts
+                entry["last_active_reason"] = "刚申请上线"
+                entry["warned"] = False
+                entry["stopping"] = False
+                entry["blocked_reason"] = ""
+                entry["triggered_stop"] = False
+
+    def sync_sessions(self, sessions: list[SessionInfo], now: float | None = None) -> None:
+        ts = time.time() if now is None else float(now)
+        live_ids: set[str] = set()
+        with self._lock:
+            for s in sessions:
+                tid = self._track_id(s)
+                live_ids.add(tid)
+                entry = self._entries.get(tid)
+                if entry is None:
+                    self._entries[tid] = self._new_entry(s, ts, "开始计时")
+                else:
+                    entry["session_key"] = s.key
+                    entry["account_id"] = s.account_id
+                    entry["account_short"] = s.account_short
+                    entry["name"] = s.name
+                    entry["hardware"] = s.hardware
+                    entry["endpoint"] = s.endpoint
+            for tid in list(self._entries.keys()):
+                if tid not in live_ids:
+                    self._entries.pop(tid, None)
+
+    def _bump_active_locked(self, entry: dict, ts: float, reason: str) -> None:
+        if ts >= float(entry["last_active_ts"]):
+            entry["last_active_ts"] = ts
+            entry["last_active_reason"] = reason
+            entry["warned"] = False
+            entry["blocked_reason"] = ""
+            entry["triggered_stop"] = False
+
+    def record_cli_activity(
+        self, session: SessionInfo, cli_ts: float | None, cli_reason: str, now: float | None = None
+    ) -> bool:
+        if cli_ts is None:
+            return False
+        cur = time.time() if now is None else float(now)
+        eff_ts = min(float(cli_ts), cur)
+        with self._lock:
+            entry = self._entries.get(self._track_id(session))
+            if entry is None:
+                entry = self._new_entry(session, cur, "开始计时")
+                self._entries[self._track_id(session)] = entry
+            if eff_ts > float(entry["last_active_ts"]):
+                self._bump_active_locked(entry, eff_ts, cli_reason or "CLI 操作")
+                return True
+        return False
+
+    def record_kernel_activity(
+        self, session: SessionInfo, k_info: dict, now: float | None = None
+    ) -> bool:
+        cur = time.time() if now is None else float(now)
+        tid = self._track_id(session)
+        active = False
+        with self._lock:
+            entry = self._entries.get(tid)
+            if entry is None:
+                entry = self._new_entry(session, cur, "开始计时")
+                self._entries[tid] = entry
+            entry["last_probe_ts"] = cur
+            if k_info.get("ok"):
+                entry["last_verify_ok"] = True
+                entry["last_verify_ts"] = cur
+                busy = bool(k_info.get("any_busy"))
+                entry["last_kernel_busy"] = busy
+                if busy:
+                    self._bump_active_locked(entry, cur, "内核执行中")
+                    active = True
+                else:
+                    kts = k_info.get("last_activity_ts")
+                    if kts is not None:
+                        eff_ts = min(float(kts), cur)
+                        if eff_ts > float(entry["last_active_ts"]) and eff_ts >= float(entry["first_seen_ts"]):
+                            self._bump_active_locked(entry, eff_ts, "内核/网页操作")
+                            active = True
+            elif not k_info.get("has_runtime_info"):
+                # Never connected via local sessions.json
+                entry["last_verify_ok"] = True
+                entry["last_verify_ts"] = cur
+                entry["last_kernel_busy"] = False
+            else:
+                entry["last_verify_ok"] = False
+                entry["last_kernel_busy"] = False
+        return active
+
+    def record_telemetry(
+        self,
+        session: SessionInfo,
+        telemetry: dict | None,
+        timeout_sec: float,
+        now: float | None = None,
+    ) -> bool:
+        if not telemetry or not isinstance(telemetry, dict):
+            return False
+        cur = time.time() if now is None else float(now)
+        tid = self._track_id(session)
+        gpu = telemetry.get("gpu") if isinstance(telemetry.get("gpu"), dict) else {}
+        host = telemetry.get("host") if isinstance(telemetry.get("host"), dict) else {}
+        act = telemetry.get("activity") if isinstance(telemetry.get("activity"), dict) else {}
+        prog = telemetry.get("progress") if isinstance(telemetry.get("progress"), dict) else {}
+
+        gpu_util = gpu.get("util_gpu") if not gpu.get("error") else None
+        cpu_pct = host.get("cpu_pct")
+        log_mt = act.get("latest_log_mtime")
+        art_mt = act.get("latest_artifact_mtime")
+        prog_mt = act.get("progress_mtime")
+        prog_running = bool(act.get("progress_running") or prog.get("running"))
+
+        # Use remote timestamp skew protection: compare remote mtimes against remote ts when available
+        remote_now = telemetry.get("ts")
+        ref_now = float(remote_now) if isinstance(remote_now, (int, float)) else cur
+        fresh_window = 120.0
+
+        active = False
+        with self._lock:
+            entry = self._entries.get(tid)
+            if entry is None:
+                entry = self._new_entry(session, cur, "开始计时")
+                self._entries[tid] = entry
+            entry["last_probe_ts"] = cur
+            entry["last_verify_ok"] = True
+            entry["last_verify_ts"] = cur
+            entry["last_gpu_util"] = float(gpu_util) if isinstance(gpu_util, (int, float)) else None
+            entry["last_cpu_pct"] = float(cpu_pct) if isinstance(cpu_pct, (int, float)) else None
+
+            reasons: list[str] = []
+            if isinstance(gpu_util, (int, float)) and float(gpu_util) >= AUTO_STOP_GPU_BUSY_PCT:
+                reasons.append(f"GPU 计算中 ({float(gpu_util):.0f}%)")
+            if isinstance(cpu_pct, (int, float)) and float(cpu_pct) >= AUTO_STOP_CPU_BUSY_PCT:
+                reasons.append(f"CPU 忙碌 ({float(cpu_pct):.0f}%)")
+
+            if isinstance(log_mt, (int, float)):
+                prev_log = entry.get("seen_log_mtime")
+                if prev_log is not None and float(log_mt) > float(prev_log) + 0.5:
+                    reasons.append("训练日志写入中")
+                elif prev_log is None and (ref_now - float(log_mt)) <= fresh_window:
+                    reasons.append("近期日志更新")
+                if prev_log is None or float(log_mt) > float(prev_log):
+                    entry["seen_log_mtime"] = float(log_mt)
+
+            if isinstance(art_mt, (int, float)):
+                prev_art = entry.get("seen_artifact_mtime")
+                if prev_art is not None and float(art_mt) > float(prev_art) + 0.5:
+                    reasons.append("训练产物更新中")
+                elif prev_art is None and (ref_now - float(art_mt)) <= fresh_window:
+                    reasons.append("近期产物更新")
+                if prev_art is None or float(art_mt) > float(prev_art):
+                    entry["seen_artifact_mtime"] = float(art_mt)
+
+            if isinstance(prog_mt, (int, float)):
+                prev_prog = entry.get("seen_progress_mtime")
+                if prev_prog is not None and float(prog_mt) > float(prev_prog) + 0.5:
+                    reasons.append("任务进度更新中")
+                elif prog_running and (ref_now - float(prog_mt)) <= min(timeout_sec, 900.0):
+                    reasons.append("任务运行中")
+                if prev_prog is None or float(prog_mt) > float(prev_prog):
+                    entry["seen_progress_mtime"] = float(prog_mt)
+
+            if reasons:
+                self._bump_active_locked(entry, cur, reasons[0])
+                active = True
+            else:
+                entry["blocked_reason"] = ""
+        return active
+
+    def reset_timer(self, session_key: str = "", now: float | None = None) -> int:
+        cur = time.time() if now is None else float(now)
+        count = 0
+        with self._lock:
+            for entry in self._entries.values():
+                if not session_key or entry["session_key"] == session_key:
+                    self._bump_active_locked(entry, cur, "手动重置计时")
+                    entry["stopping"] = False
+                    count += 1
+        return count
+
+    def needs_bg_probe(
+        self, session: SessionInfo, timeout_sec: float, now: float | None = None
+    ) -> bool:
+        cur = time.time() if now is None else float(now)
+        with self._lock:
+            entry = self._entries.get(self._track_id(session))
+            if entry is None:
+                return True
+            if entry.get("stopping") or entry.get("triggered_stop"):
+                return False
+            idle_sec = cur - float(entry["last_active_ts"])
+            if idle_sec >= max(0.0, timeout_sec - AUTO_STOP_WARN_BEFORE_SEC):
+                return True
+            interval = min(AUTO_STOP_BG_PROBE_SEC, max(20.0, timeout_sec / 10.0))
+            return (cur - float(entry.get("last_probe_ts") or 0.0)) >= interval
+
+    def evaluate(
+        self, enabled: bool, timeout_minutes: int, now: float | None = None
+    ) -> tuple[list[dict], list[dict]]:
+        """Return (warn_targets, stop_candidates) without mutating remote state."""
+        if not enabled:
+            return [], []
+        cur = time.time() if now is None else float(now)
+        timeout_sec = float(_clamp_idle_minutes(timeout_minutes) * 60)
+        warn_before = AUTO_STOP_WARN_BEFORE_SEC if timeout_minutes >= 6 else 0.0
+        warn_list: list[dict] = []
+        stop_list: list[dict] = []
+        with self._lock:
+            for entry in self._entries.values():
+                if entry.get("stopping") or entry.get("triggered_stop"):
+                    continue
+                idle_sec = cur - float(entry["last_active_ts"])
+                rem = timeout_sec - idle_sec
+                if rem <= 0:
+                    entry["stopping"] = True
+                    stop_list.append(dict(entry))
+                elif warn_before > 0 and rem <= warn_before and not entry.get("warned"):
+                    entry["warned"] = True
+                    warn_list.append({**dict(entry), "remaining_sec": rem})
+        return warn_list, stop_list
+
+    def mark_stop_aborted(self, session: SessionInfo, blocked_reason: str = "") -> None:
+        with self._lock:
+            entry = self._entries.get(self._track_id(session))
+            if entry is not None:
+                entry["stopping"] = False
+                if blocked_reason:
+                    entry["blocked_reason"] = blocked_reason
+
+    def mark_stop_completed(
+        self, session: SessionInfo, timeout_minutes: int, now: float | None = None
+    ) -> None:
+        cur = time.time() if now is None else float(now)
+        with self._lock:
+            entry = self._entries.get(self._track_id(session))
+            if entry is not None:
+                entry["stopping"] = False
+                entry["triggered_stop"] = True
+            self._last_auto_stop_info = {
+                "time": datetime.fromtimestamp(cur).strftime("%H:%M:%S"),
+                "account_short": session.account_short,
+                "session_name": session.name,
+                "hardware": session.hardware,
+                "timeout_minutes": _clamp_idle_minutes(timeout_minutes),
+            }
+
+    def snapshot(
+        self, enabled: bool, timeout_minutes: int, now: float | None = None
+    ) -> dict:
+        cur = time.time() if now is None else float(now)
+        mins = _clamp_idle_minutes(timeout_minutes)
+        timeout_sec = float(mins * 60)
+        sessions_out: dict[str, dict] = {}
+        min_rem: float | None = None
+        with self._lock:
+            for entry in self._entries.values():
+                idle_sec = max(0.0, cur - float(entry["last_active_ts"]))
+                rem_sec = max(0.0, timeout_sec - idle_sec)
+                if min_rem is None or rem_sec < min_rem:
+                    min_rem = rem_sec
+                busy_now = bool(
+                    entry.get("last_kernel_busy")
+                    or (entry.get("last_gpu_util") is not None and entry["last_gpu_util"] >= AUTO_STOP_GPU_BUSY_PCT)
+                    or (entry.get("last_cpu_pct") is not None and entry["last_cpu_pct"] >= AUTO_STOP_CPU_BUSY_PCT)
+                )
+                sessions_out[entry["session_key"]] = {
+                    "session_key": entry["session_key"],
+                    "account_short": entry["account_short"],
+                    "name": entry["name"],
+                    "hardware": entry["hardware"],
+                    "idle_sec": round(idle_sec, 1),
+                    "remaining_sec": round(rem_sec, 1),
+                    "deadline_ts": float(entry["last_active_ts"]) + timeout_sec,
+                    "last_active_ts": float(entry["last_active_ts"]),
+                    "last_active_reason": str(entry.get("last_active_reason") or "开始计时"),
+                    "busy": busy_now,
+                    "warned": bool(entry.get("warned")),
+                    "stopping": bool(entry.get("stopping")),
+                    "blocked_reason": str(entry.get("blocked_reason") or ""),
+                    "verified": bool(entry.get("last_verify_ok")),
+                }
+            last_info = dict(self._last_auto_stop_info) if self._last_auto_stop_info else None
+        return {
+            "enabled": bool(enabled),
+            "timeout_minutes": mins,
+            "timeout_sec": int(timeout_sec),
+            "now_ts": cur,
+            "min_remaining_sec": round(min_rem, 1) if min_rem is not None else None,
+            "sessions": sessions_out,
+            "last_stopped": last_info,
+        }
+
+
 class AlertDispatcher:
     """Non-blocking serialized Windows desktop notification + 3x Chinese TTS broadcaster."""
 
@@ -2780,6 +3383,7 @@ class MonitorBackend:
         self.cfg = load_settings()
         self.ledger = UsageLedger()
         self.alerts = AlertDispatcher()
+        self.idle_guard = IdleAutoStopTracker()
         self.lock = threading.Lock()
         self.window: webview.Window | None = None
         self.server_url: str = ""
@@ -2945,10 +3549,169 @@ class MonitorBackend:
                 self._dedup_released[k] = now
 
     def on_gpu_acquired(self, account_id: str, session_name: str, hardware: str, endpoint: str = "") -> None:
+        with self.lock:
+            acc_short = _account_short(self.cfg, account_id)
+        self.idle_guard.note_acquired(account_id, acc_short, session_name, hardware, endpoint=endpoint)
         self._emit_acquired_alert(account_id, session_name, hardware, endpoint=endpoint)
         with self.lock:
             self.selected_session_key = f"{account_id}:{session_name}"
         self.trigger_refresh()
+
+    def _emit_idle_warning_alert(self, entry: dict, timeout_minutes: int) -> None:
+        with self.lock:
+            en_n = bool(self.cfg.get("notify_enabled", True))
+            en_v = bool(self.cfg.get("voice_enabled", True))
+        acc = str(entry.get("account_short") or entry.get("account_id") or "")
+        hw_code = str(entry.get("hardware") or "GPU")
+        hw_lbl = _accel_label(hw_code)
+        hw_voice = _accel_voice(hw_code)
+        rem_min = max(1, int(round(float(entry.get("remaining_sec") or 0) / 60.0)))
+        self.alerts.emit(
+            kind="idle_warn",
+            title="Colab 算力即将闲置自动释放",
+            body=f"{acc} 的 {hw_lbl} 已接近 {timeout_minutes} 分钟无操作，约 {rem_min} 分钟后自动关闭释放。如仍需使用请执行操作或在看板点击「重置计时」。",
+            voice_text=f"{acc}，{hw_voice}即将闲置自动释放",
+            enable_notify=en_n,
+            enable_voice=en_v,
+        )
+
+    def _emit_idle_stopped_alert(self, session: SessionInfo, timeout_minutes: int) -> None:
+        with self.lock:
+            en_n = bool(self.cfg.get("notify_enabled", True))
+            en_v = bool(self.cfg.get("voice_enabled", True))
+            dedup_keys = [f"ep:{session.endpoint}" if session.endpoint else "", f"nm:{session.account_id}:{session.name}"]
+            if not self._should_announce(self._dedup_released, dedup_keys):
+                return
+        hw_lbl = _accel_label(session.hardware or "GPU")
+        hw_voice = _accel_voice(session.hardware or "GPU")
+        self.alerts.emit(
+            kind="released",
+            title="Colab 闲置超时已自动释放",
+            body=f"{session.account_short} 的 {hw_lbl}（{session.name}）连续 {timeout_minutes} 分钟无操作，已自动关闭并停止计费。",
+            voice_text=f"{session.account_short}，{hw_voice}闲置自动释放",
+            enable_notify=en_n,
+            enable_voice=en_v,
+        )
+
+    def _verify_and_auto_stop_session(
+        self,
+        cfg_copy: dict,
+        session: SessionInfo,
+        timeout_minutes: int,
+        log_path: str,
+        already_verified_tel: dict | None = None,
+    ) -> None:
+        timeout_sec = float(_clamp_idle_minutes(timeout_minutes) * 60)
+        cli_ts, cli_reason = _read_cli_history_activity(session.name)
+        if self.idle_guard.record_cli_activity(session, cli_ts, cli_reason):
+            self.idle_guard.mark_stop_aborted(session)
+            return
+
+        k_info = _inspect_remote_kernel_activity(cfg_copy, session, timeout=7.0)
+        if k_info.get("gone"):
+            self.idle_guard.mark_stop_aborted(session, "远端会话已结束")
+            self.trigger_refresh()
+            return
+        if self.idle_guard.record_kernel_activity(session, k_info):
+            self.idle_guard.mark_stop_aborted(session)
+            return
+
+        has_rt = bool(k_info.get("has_runtime_info"))
+        if has_rt:
+            if not k_info.get("ok"):
+                self.idle_guard.mark_stop_aborted(session, f"复核失败已暂缓：{k_info.get('error') or '连接异常'}")
+                return
+            tel = already_verified_tel
+            if tel is None:
+                tel, tel_err = fetch_session_telemetry(cfg_copy, session, log_path)
+                if tel is None:
+                    self.idle_guard.mark_stop_aborted(session, f"复核失败已暂缓：{tel_err or '遥测异常'}")
+                    return
+            if self.idle_guard.record_telemetry(session, tel, timeout_sec):
+                self.idle_guard.mark_stop_aborted(session)
+                return
+
+        cli_ts2, cli_reason2 = _read_cli_history_activity(session.name)
+        if self.idle_guard.record_cli_activity(session, cli_ts2, cli_reason2):
+            self.idle_guard.mark_stop_aborted(session)
+            return
+
+        with self.lock:
+            still_enabled = bool(self.cfg.get("auto_stop_idle_enabled", True))
+            cur_mins = _clamp_idle_minutes(self.cfg.get("auto_stop_idle_minutes", DEFAULT_AUTO_STOP_IDLE_MINUTES))
+            still_live = session.key in self.sessions_by_key
+        if not still_enabled or not still_live:
+            self.idle_guard.mark_stop_aborted(session)
+            return
+
+        snap = self.idle_guard.snapshot(enabled=True, timeout_minutes=cur_mins)
+        s_info = snap["sessions"].get(session.key)
+        if not s_info or float(s_info["remaining_sec"]) > 0:
+            self.idle_guard.mark_stop_aborted(session)
+            return
+
+        ok, msg = stop_remote_session(cfg_copy, session)
+        if ok:
+            self._mark_manual_stop(session)
+            self.idle_guard.mark_stop_completed(session, cur_mins)
+            self._emit_idle_stopped_alert(session, cur_mins)
+            with self.lock:
+                self.state["status_level"] = "warn"
+                self.state["status_text"] = f"已自动释放闲置算力：{session.account_short} · {session.name}（连续 {cur_mins} 分钟无操作）"
+            self.trigger_refresh()
+        else:
+            self.idle_guard.mark_stop_aborted(session, f"自动释放失败：{msg[:80]}")
+
+    def _run_idle_guard_cycle(
+        self,
+        cfg_copy: dict,
+        all_sessions: list[SessionInfo],
+        selected_session: SessionInfo | None,
+        selected_telemetry: dict | None,
+        log_path: str,
+    ) -> None:
+        enabled = bool(cfg_copy.get("auto_stop_idle_enabled", True))
+        timeout_mins = _clamp_idle_minutes(cfg_copy.get("auto_stop_idle_minutes", DEFAULT_AUTO_STOP_IDLE_MINUTES))
+        timeout_sec = float(timeout_mins * 60)
+
+        self.idle_guard.sync_sessions(all_sessions)
+        if not all_sessions or not enabled:
+            return
+
+        by_key = {s.key: s for s in all_sessions}
+        for s in all_sessions:
+            cli_ts, cli_reason = _read_cli_history_activity(s.name)
+            self.idle_guard.record_cli_activity(s, cli_ts, cli_reason)
+
+            is_selected = bool(selected_session and s.key == selected_session.key)
+            if is_selected:
+                k_info = _inspect_remote_kernel_activity(cfg_copy, s, timeout=6.0)
+                if not k_info.get("gone"):
+                    self.idle_guard.record_kernel_activity(s, k_info)
+                if selected_telemetry is not None:
+                    self.idle_guard.record_telemetry(s, selected_telemetry, timeout_sec)
+            elif self.idle_guard.needs_bg_probe(s, timeout_sec):
+                k_info = _inspect_remote_kernel_activity(cfg_copy, s, timeout=6.0)
+                if not k_info.get("gone"):
+                    k_active = self.idle_guard.record_kernel_activity(s, k_info)
+                    if not k_active and k_info.get("has_runtime_info") and k_info.get("ok"):
+                        bg_tel, _ = fetch_session_telemetry(cfg_copy, s, log_path)
+                        if bg_tel is not None:
+                            self.idle_guard.record_telemetry(s, bg_tel, timeout_sec)
+
+        warn_list, stop_list = self.idle_guard.evaluate(enabled=enabled, timeout_minutes=timeout_mins)
+        for w in warn_list:
+            self._emit_idle_warning_alert(w, timeout_mins)
+        for st_entry in stop_list:
+            sess = by_key.get(st_entry["session_key"])
+            if not sess:
+                continue
+            pre_tel = selected_telemetry if (selected_session and sess.key == selected_session.key) else None
+            threading.Thread(
+                target=self._verify_and_auto_stop_session,
+                args=(cfg_copy, sess, timeout_mins, log_path, pre_tel),
+                daemon=True,
+            ).start()
 
     def _mark_manual_stop(self, sess: SessionInfo) -> None:
         now = time.time()
@@ -3305,6 +4068,14 @@ class MonitorBackend:
                     self.ledger.update(results, target, telemetry)
                     self.state["history"] = self._history_snapshot(target.key)
                     self.state["ledger"] = self.ledger.payload(accs)
+
+            self._run_idle_guard_cycle(
+                cfg_copy,
+                all_sessions,
+                target,
+                telemetry if target is not None else None,
+                log_path,
+            )
         finally:
             with self.lock:
                 self.state["loading"] = False
@@ -3314,8 +4085,11 @@ class MonitorBackend:
         with self.lock:
             snap = json.loads(json.dumps(self.state, ensure_ascii=False))
             snap["server_url"] = self.server_url
+            auto_en = bool(self.cfg.get("auto_stop_idle_enabled", True))
+            auto_min = _clamp_idle_minutes(self.cfg.get("auto_stop_idle_minutes", DEFAULT_AUTO_STOP_IDLE_MINUTES))
         snap["requester"] = self.requester.snapshot()
         snap["alerts"] = self.alerts.snapshot()
+        snap["auto_stop"] = self.idle_guard.snapshot(enabled=auto_en, timeout_minutes=auto_min)
         return snap
 
     def trigger_refresh(self) -> dict:
@@ -3366,6 +4140,30 @@ class MonitorBackend:
                 "notify_enabled": self.cfg["notify_enabled"],
             }
 
+    def set_auto_stop_config(self, enabled: bool | None = None, minutes: int | float | None = None) -> dict:
+        just_enabled = False
+        with self.lock:
+            prev_enabled = bool(self.cfg.get("auto_stop_idle_enabled", True))
+            if enabled is not None:
+                self.cfg["auto_stop_idle_enabled"] = bool(enabled)
+                just_enabled = (not prev_enabled) and bool(enabled)
+            if minutes is not None:
+                self.cfg["auto_stop_idle_minutes"] = _clamp_idle_minutes(minutes)
+            self.state["settings"] = json.loads(json.dumps(self.cfg, ensure_ascii=False))
+            save_settings(self.cfg)
+            res = {
+                "ok": True,
+                "auto_stop_idle_enabled": self.cfg["auto_stop_idle_enabled"],
+                "auto_stop_idle_minutes": self.cfg["auto_stop_idle_minutes"],
+            }
+        if just_enabled:
+            self.idle_guard.reset_timer("")
+        return res
+
+    def reset_auto_stop_timer(self, session_key: str = "") -> dict:
+        count = self.idle_guard.reset_timer(str(session_key or "").strip())
+        return {"ok": True, "reset_count": count}
+
     def test_alert(self, kind: str = "acquired", account_id: str | None = None, gpu: str | None = None) -> dict:
         with self.lock:
             en_n = bool(self.cfg.get("notify_enabled", True))
@@ -3413,10 +4211,18 @@ class MonitorBackend:
         return {"selected": key}
 
     def save_user_settings(self, updated: dict) -> dict:
+        just_enabled = False
         with self.lock:
+            prev_enabled = bool(self.cfg.get("auto_stop_idle_enabled", True))
             for k in ("colab_exe", "log_path"):
                 if k in updated and isinstance(updated[k], str) and updated[k].strip():
                     self.cfg[k] = updated[k].strip()
+            if "auto_stop_idle_enabled" in updated and updated["auto_stop_idle_enabled"] is not None:
+                new_en = bool(updated["auto_stop_idle_enabled"])
+                just_enabled = (not prev_enabled) and new_en
+                self.cfg["auto_stop_idle_enabled"] = new_en
+            if "auto_stop_idle_minutes" in updated and updated["auto_stop_idle_minutes"] is not None:
+                self.cfg["auto_stop_idle_minutes"] = _clamp_idle_minutes(updated["auto_stop_idle_minutes"])
             if isinstance(updated.get("accounts"), list) and len(updated["accounts"]) > 0:
                 norm_accs = _normalize_accounts(updated["accounts"])
                 self.cfg["accounts"] = norm_accs
@@ -3429,6 +4235,8 @@ class MonitorBackend:
             self.state["settings"] = json.loads(json.dumps(self.cfg, ensure_ascii=False))
             self.state["ledger"] = self.ledger.payload(self.cfg["accounts"])
             save_settings(self.cfg)
+        if just_enabled:
+            self.idle_guard.reset_timer("")
         self.trigger_refresh()
         return {"ok": True, "settings": self.state["settings"]}
 
@@ -3594,6 +4402,15 @@ def start_local_server(backend: MonitorBackend) -> tuple[ThreadedHTTPServer, int
                         notify_enabled=data.get("notify_enabled"),
                     )
                 )
+            elif self.path == "/api/auto_stop/config":
+                self._send_json(
+                    backend.set_auto_stop_config(
+                        enabled=data.get("enabled"),
+                        minutes=data.get("minutes"),
+                    )
+                )
+            elif self.path == "/api/auto_stop/reset":
+                self._send_json(backend.reset_auto_stop_timer(str(data.get("key", ""))))
             elif self.path == "/api/alerts/test":
                 self._send_json(
                     backend.test_alert(
@@ -4856,6 +5673,18 @@ HTML_UI = r"""<!DOCTYPE html>
           </div>
         </div>
 
+        <div class="alert-panel-box">
+          <div class="switch-row">
+            <label class="toggle-pill"><input id="chkAutoStopIdle" type="checkbox" checked /> 申请到卡后无操作自动释放（闲置保护）</label>
+            <div style="display:flex;align-items:center;gap:6px">
+              <span class="field-hint">无操作时长</span>
+              <input id="inAutoStopMinutes" class="glass-input" type="number" min="5" max="720" value="30" style="width:76px;padding:4px 8px" />
+              <span class="field-hint">分钟</span>
+            </div>
+          </div>
+          <div class="field-hint">仅在 GPU 低负载 (&lt;5%)、CPU 低负载 (&lt;25%)、无活跃内核且无新日志/CLI 操作达到设定时长后自动停止释放；断网或复核失败时暂缓释放，避免误杀训练。提前 3 分钟弹窗与语音提醒。</div>
+        </div>
+
         <div id="accountsEditorList" style="display:flex;flex-direction:column;gap:9px"></div>
       </div>
     </div>
@@ -5229,6 +6058,39 @@ function selectReqTab(tabId) {
   }
 }
 
+function formatAutoStopBadge(info, autoCfg) {
+  if (!autoCfg || !autoCfg.enabled) {
+    return { cls: "badge", text: "闲置保护已关", title: "可在「⚙ 账号/设置」中开启" };
+  }
+  const mins = autoCfg.timeout_minutes || 30;
+  if (!info) {
+    return { cls: "badge", text: `闲置 ${mins}m`, title: "等待首次活动采样" };
+  }
+  if (info.stopping) {
+    return { cls: "badge err", text: "正在自动释放...", title: "已完成闲置超时判定，正在复核并停止会话" };
+  }
+  if (info.blocked_reason) {
+    return { cls: "badge warn", text: "暂缓自动释放", title: info.blocked_reason };
+  }
+  const rem = Math.max(0, Number(info.remaining_sec || 0));
+  const reason = info.last_active_reason || "开始计时";
+  if (info.busy) {
+    return { cls: "badge ok", text: `活跃中 · ${mins}m`, title: `最近活动：${reason}` };
+  }
+  if (rem <= 180) {
+    return { cls: "badge warn", text: `${fmtMMSS(rem)} 后释放`, title: `最近活动：${reason}` };
+  }
+  return { cls: "badge blue", text: `闲置余 ${fmtMMSS(rem)}`, title: `无操作 ${mins} 分钟自动释放 · 最近活动：${reason}` };
+}
+
+async function resetIdleTimer(key) {
+  const res = await apiPost("/api/auto_stop/reset", { key: key || "" });
+  if (res && res.ok) {
+    showToast(key ? "已重置该会话的闲置自动释放计时" : "已重置全部在线会话的闲置计时");
+    pollNow();
+  }
+}
+
 function renderAccountsGrid(st) {
   const order = st.account_order || Object.keys(st.accounts || {});
   const accs = st.accounts || {};
@@ -5339,12 +6201,32 @@ function renderAccountsGrid(st) {
 
   // Pinned Global Summary & Quick Release card
   const activeSess = allSess.find((s) => s.key === selectedKey);
+  const autoStop = st.auto_stop || { enabled: true, timeout_minutes: 30, sessions: {} };
+  const autoMins = autoStop.timeout_minutes || 30;
   const selOpts = allSess.length
     ? allSess.map((s) => `<option value="${escapeHtml(s.key)}" ${s.key === selectedKey ? "selected" : ""}>${escapeHtml(s.label)}</option>`).join("")
     : '<option value="">无活跃会话</option>';
   const metaTxt = activeSess
     ? `当前监控: ${activeSess.label} (${activeSess.endpoint})`
-    : (totRate > 0.01 ? "检测到计费进行中，正在重新同步在线会话..." : "所有账号当前均无运行中的 GPU 会话");
+    : (totRate > 0.01 ? "检测到计费进行中，正在重新同步在线会话..." : `所有账号当前均无运行中的 GPU 会话 · 闲置保护：${autoStop.enabled ? autoMins + "m 无操作自动释放" : "已关闭"}`);
+
+  let autoRowHtml = "";
+  if (allSess.length) {
+    const curAutoInfo = activeSess && autoStop.sessions ? autoStop.sessions[activeSess.key] : null;
+    const ab = formatAutoStopBadge(curAutoInfo, autoStop);
+    const minRem = autoStop.min_remaining_sec;
+    const summaryText = !autoStop.enabled
+      ? "自动释放已关闭"
+      : (minRem != null ? `最短剩余 ${fmtMMSS(minRem)}` : `${autoMins}m 自动释放`);
+    autoRowHtml = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">
+        <div style="display:flex;align-items:center;gap:6px;min-width:0">
+          <span class="${ab.cls}" title="${escapeHtml(ab.title)}">${escapeHtml(ab.text)}</span>
+          <span class="empty-hint" title="${escapeHtml(ab.title)}">${escapeHtml(summaryText)}</span>
+        </div>
+        ${autoStop.enabled ? `<button type="button" class="pill-btn xs" onclick="resetIdleTimer('')" title="重置所有在线显卡的闲置计时">↺ 重置计时</button>` : ""}
+      </div>`;
+  }
 
   document.getElementById("globalSummaryWrap").innerHTML = `
     <article class="glass acc-card">
@@ -5361,6 +6243,7 @@ function renderAccountsGrid(st) {
         <button type="button" class="pill-btn danger xs" ${allSess.length ? "" : "disabled"} onclick="promptReleaseSession('${escapeHtml(selectedKey)}')">释放当前</button>
         <button type="button" class="pill-btn danger xs" ${allSess.length > 1 ? "" : "disabled"} onclick="promptReleaseAllSessions()">释放全部</button>
       </div>
+      ${autoRowHtml}
       <div class="empty-hint">${escapeHtml(metaTxt)}</div>
     </article>`;
 
@@ -5687,21 +6570,28 @@ function renderRequesterAndAlerts(st) {
     }
   }
 
-  // Active GPU quick-release box inside Request View (with Jump-to-Monitor button!)
+  // Active GPU quick-release box inside Request View (with Jump-to-Monitor button & idle timer!)
   document.getElementById("btnReleaseAllTop").disabled = allSess.length === 0;
   const relList = document.getElementById("activeGpuReleaseList");
+  const autoStopCfg = st.auto_stop || { enabled: true, timeout_minutes: 30, sessions: {} };
   relList.innerHTML = allSess.length
-    ? allSess.map((sess) => `
+    ? allSess.map((sess) => {
+      const aInfo = autoStopCfg.sessions ? autoStopCfg.sessions[sess.key] : null;
+      const ab = formatAutoStopBadge(aInfo, autoStopCfg);
+      return `
       <div class="active-gpu-row">
-        <div>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
           <b>${escapeHtml(sess.account_short)} · ${escapeHtml(accelDisplay(sess.hardware, /high/i.test(sess.shape || "")))}</b>
-          <span class="empty-hint" style="margin-left:6px">会话 ${escapeHtml(sess.name)} · ${escapeHtml(sess.shape)}</span>
+          <span class="empty-hint">会话 ${escapeHtml(sess.name)} · ${escapeHtml(sess.shape)}</span>
+          <span class="${ab.cls}" title="${escapeHtml(ab.title)}">${escapeHtml(ab.text)}</span>
         </div>
-        <div style="display:flex;gap:6px">
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          ${autoStopCfg.enabled ? `<button type="button" class="pill-btn xs" onclick="resetIdleTimer('${escapeHtml(sess.key)}')" title="重置该会话闲置计时">↺ 重置</button>` : ""}
           <button type="button" class="pill-btn xs" onclick="jumpToGpuMonitor('${escapeHtml(sess.key)}')">📊 跳转监控</button>
           <button type="button" class="pill-btn danger xs" onclick="promptReleaseSession('${escapeHtml(sess.key)}')">⏹ 释放显卡</button>
         </div>
-      </div>`).join("")
+      </div>`;
+    }).join("")
     : '<span class="empty-hint">当前所有账号均无运行中的 GPU 会话</span>';
 
   // Global logs feed
@@ -6348,6 +7238,10 @@ function openSettingsModal() {
   const s = latestState.settings;
   document.getElementById("inColabExe").value = s.colab_exe || "";
   document.getElementById("inLogPath").value = s.log_path || "auto";
+  const autoChk = document.getElementById("chkAutoStopIdle");
+  if (autoChk) autoChk.checked = s.auto_stop_idle_enabled !== false;
+  const autoMin = document.getElementById("inAutoStopMinutes");
+  if (autoMin) autoMin.value = s.auto_stop_idle_minutes || 30;
   editingAccounts = JSON.parse(JSON.stringify(s.accounts || []));
   renderAccountsEditor();
   document.getElementById("settingsModal").classList.add("open");
@@ -6410,9 +7304,13 @@ async function browseInto(inputId) {
   if (path) document.getElementById(inputId).value = path;
 }
 async function saveSettingsModal() {
+  const autoMinVal = Number(document.getElementById("inAutoStopMinutes").value || 30);
+  const clampedMin = Math.max(5, Math.min(720, Math.round(Number.isFinite(autoMinVal) ? autoMinVal : 30)));
   await apiPost("/api/save_settings", {
     colab_exe: document.getElementById("inColabExe").value,
     log_path: document.getElementById("inLogPath").value,
+    auto_stop_idle_enabled: Boolean(document.getElementById("chkAutoStopIdle").checked),
+    auto_stop_idle_minutes: clampedMin,
     accounts: editingAccounts,
   });
   closeModal("settingsModal");

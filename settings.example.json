@@ -4,6 +4,8 @@
   "log_path": "auto",
   "voice_enabled": true,
   "notify_enabled": true,
+  "auto_stop_idle_enabled": true,
+  "auto_stop_idle_minutes": 30,
   "req_account": "acc1",
   "req_gpu": "A100",
   "req_high_mem": false,
