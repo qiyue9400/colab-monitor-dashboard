@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Colab Pro Multi-Account & Multi-GPU Real-Time Dashboard — White Liquid Glass v5.5.
+"""Colab Pro Multi-Account & Multi-GPU Real-Time Dashboard — White Liquid Glass v5.6.
 
 Features:
   - Dynamic 1–5 Colab Pro accounts management (OAuth2 / ADC, add/edit/enable/remove)
@@ -25,7 +25,9 @@ import os
 import queue
 import random
 import re
+import shutil
 import socket
+import shutil
 import socketserver
 import ssl
 import struct
@@ -46,8 +48,13 @@ from pathlib import Path
 import webview
 
 APP_TITLE = "Colab Pro 算力监控看板"
-APP_VERSION = "5.5"
+APP_VERSION = "5.6"
 WINDOW_TITLE = f"{APP_TITLE} · {APP_VERSION}"
+GITHUB_REPO = "qiyue9400/colab-monitor-dashboard"
+GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
+GITHUB_LATEST_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+GITHUB_LATEST_WEB_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
+ALLOWED_UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com")
 MUTEX_NAME = "Local\\ColabProMonitorDashboard_SingleInstance_v2"
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 RELEASE_CONFIRM_MISSES = 2
@@ -3391,6 +3398,466 @@ class MultiGpuRequester:
         }
 
 
+def _parse_version_tuple(raw: str) -> tuple[int, ...]:
+    s = str(raw or "").strip()
+    s = re.sub(r"^[vV]\s*", "", s)
+    m = re.match(r"^(\d+(?:\.\d+)*)", s)
+    if not m:
+        return (0,)
+    return tuple(int(p) for p in m.group(1).split("."))
+
+
+def _compare_versions(latest: str, current: str) -> int:
+    a = list(_parse_version_tuple(latest))
+    b = list(_parse_version_tuple(current))
+    n = max(len(a), len(b))
+    a += [0] * (n - len(a))
+    b += [0] * (n - len(b))
+    return 1 if a > b else (-1 if a < b else 0)
+
+
+def _extract_sha256_from_text(text: str) -> str:
+    m = re.search(r"SHA256[^0-9A-Fa-f]{0,12}([0-9A-Fa-f]{64})", str(text or ""), re.I)
+    return m.group(1).upper() if m else ""
+
+
+def _is_allowed_update_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(str(url or "").strip())
+    except Exception:
+        return False
+    return parsed.scheme == "https" and (parsed.hostname or "").lower() in ALLOWED_UPDATE_HOSTS
+
+
+def _pick_windows_exe_asset(assets: list[dict]) -> dict | None:
+    if not isinstance(assets, list):
+        return None
+    exes = [
+        a for a in assets
+        if isinstance(a, dict)
+        and str(a.get("name") or "").lower().endswith(".exe")
+        and _is_allowed_update_url(str(a.get("browser_download_url") or ""))
+    ]
+    if not exes:
+        return None
+    for a in exes:
+        nm = str(a.get("name") or "").lower()
+        if "colabmonitordashboard" in nm and "win-x64" in nm:
+            return a
+    return exes[0]
+
+
+def _format_bytes_mb(num: int) -> str:
+    n = max(0, int(num or 0))
+    if n >= 1024 * 1024:
+        return f"{n / (1024 * 1024):.1f} MB"
+    if n >= 1024:
+        return f"{n / 1024:.0f} KB"
+    return f"{n} B"
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class AppUpdater:
+    """Checks GitHub Releases for newer versions and safely self-updates on Windows."""
+
+    def __init__(self, backend: "MonitorBackend") -> None:
+        self.backend = backend
+        self._lock = threading.Lock()
+        self._state: dict = {
+            "phase": "idle",
+            "current_version": APP_VERSION,
+            "latest_version": "",
+            "latest_tag": "",
+            "release_url": GITHUB_RELEASES_URL,
+            "release_name": "",
+            "release_notes": "",
+            "published_at": "",
+            "asset_name": "",
+            "asset_url": "",
+            "asset_size": 0,
+            "expected_sha256": "",
+            "source": "",
+            "is_frozen": bool(getattr(sys, "frozen", False)),
+            "checked_at": "",
+            "download_bytes": 0,
+            "download_total": 0,
+            "progress_pct": 0,
+            "message": "尚未检查更新",
+            "error": "",
+        }
+
+    def status(self) -> dict:
+        with self._lock:
+            return dict(self._state)
+
+    def _set_state(self, **kwargs) -> dict:
+        with self._lock:
+            self._state.update(kwargs)
+            return dict(self._state)
+
+    def _ua(self) -> str:
+        return f"ColabMonitorDashboard/{APP_VERSION}"
+
+    def _fetch_latest_via_api(self) -> dict:
+        req = urllib.request.Request(
+            GITHUB_LATEST_API_URL,
+            headers={
+                "User-Agent": self._ua(),
+                "Accept": "application/vnd.github+json",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        tag = str(data.get("tag_name") or "").strip()
+        if not tag:
+            raise RuntimeError("GitHub API 未返回有效版本号")
+        asset = _pick_windows_exe_asset(data.get("assets") or [])
+        body = str(data.get("body") or "").strip()
+        return {
+            "source": "api",
+            "latest_tag": tag,
+            "latest_version": re.sub(r"^[vV]\s*", "", tag),
+            "release_name": str(data.get("name") or tag),
+            "release_url": str(data.get("html_url") or f"{GITHUB_RELEASES_URL}/tag/{tag}"),
+            "release_notes": body[:800],
+            "published_at": str(data.get("published_at") or "")[:10],
+            "asset_name": str(asset.get("name") or "") if asset else "",
+            "asset_url": str(asset.get("browser_download_url") or "") if asset else "",
+            "asset_size": int(asset.get("size") or 0) if asset else 0,
+            "expected_sha256": _extract_sha256_from_text(body),
+        }
+
+    def _fetch_latest_via_web(self) -> dict:
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+        req = urllib.request.Request(
+            GITHUB_LATEST_WEB_URL,
+            headers={"User-Agent": self._ua()},
+        )
+        loc = ""
+        try:
+            with opener.open(req, timeout=12) as resp:
+                loc = str(resp.geturl() or "")
+        except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 303, 307, 308):
+                loc = str(e.headers.get("Location") or "")
+            else:
+                raise
+        m = re.search(r"/releases/tag/([^/?#]+)", loc)
+        if not m:
+            raise RuntimeError("无法从 GitHub 发布页获取最新版本号")
+        tag = urllib.parse.unquote(m.group(1)).strip()
+        tag_url = f"{GITHUB_RELEASES_URL}/tag/{urllib.parse.quote(tag)}"
+        ea_url = f"{GITHUB_RELEASES_URL}/expanded_assets/{urllib.parse.quote(tag)}"
+
+        asset_name = ""
+        asset_url = ""
+        asset_size = 0
+        ea_req = urllib.request.Request(ea_url, headers={"User-Agent": self._ua()})
+        with urllib.request.urlopen(ea_req, timeout=12) as resp:
+            ea_html = resp.read().decode("utf-8", errors="replace")
+        prefix = f"/{GITHUB_REPO}/releases/download/"
+        exe_paths = [
+            p for p in re.findall(r'href="([^"]+\.exe)"', ea_html, re.I)
+            if p.startswith(prefix)
+        ]
+        if exe_paths:
+            chosen = next(
+                (p for p in exe_paths if "colabmonitordashboard" in p.lower() and "win-x64" in p.lower()),
+                exe_paths[0],
+            )
+            asset_url = "https://github.com" + chosen
+            asset_name = chosen.rsplit("/", 1)[-1]
+            try:
+                head_req = urllib.request.Request(asset_url, headers={"User-Agent": self._ua()}, method="HEAD")
+                with urllib.request.urlopen(head_req, timeout=10) as hresp:
+                    cl = hresp.headers.get("Content-Length")
+                    if cl and cl.isdigit():
+                        asset_size = int(cl)
+            except Exception:
+                pass
+
+        expected_sha = ""
+        notes_snippet = ""
+        try:
+            tag_req = urllib.request.Request(tag_url, headers={"User-Agent": self._ua()})
+            with urllib.request.urlopen(tag_req, timeout=12) as tresp:
+                tag_html = tresp.read().decode("utf-8", errors="replace")
+            plain_tag_txt = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", tag_html)).strip()
+            expected_sha = _extract_sha256_from_text(plain_tag_txt)
+            bm = re.search(r'<div[^>]*class="[^"]*markdown-body[^"]*"[^>]*>(.*?)</div>', tag_html, re.S)
+            if bm:
+                txt = re.sub(r"<[^>]+>", " ", bm.group(1))
+                txt = re.sub(r"\s+", " ", txt).strip()
+                notes_snippet = txt[:600]
+                sha_in_notes = _extract_sha256_from_text(txt)
+                if sha_in_notes:
+                    expected_sha = sha_in_notes
+        except Exception:
+            pass
+
+        return {
+            "source": "web",
+            "latest_tag": tag,
+            "latest_version": re.sub(r"^[vV]\s*", "", tag),
+            "release_name": f"{tag} - {APP_TITLE}",
+            "release_url": tag_url,
+            "release_notes": notes_snippet,
+            "published_at": "",
+            "asset_name": asset_name,
+            "asset_url": asset_url,
+            "asset_size": asset_size,
+            "expected_sha256": expected_sha,
+        }
+
+    def check_for_update(self) -> dict:
+        with self._lock:
+            if self._state["phase"] in ("downloading", "applying"):
+                return dict(self._state)
+            self._state["phase"] = "checking"
+            self._state["error"] = ""
+            self._state["message"] = "正在连接 GitHub 检查最新版本..."
+
+        now_str = datetime.now().strftime("%H:%M:%S")
+        info = None
+        api_err = ""
+        try:
+            info = self._fetch_latest_via_api()
+        except Exception as exc:
+            api_err = str(exc)
+
+        if info is None:
+            try:
+                info = self._fetch_latest_via_web()
+            except Exception as web_exc:
+                err_msg = f"检查更新失败：{web_exc}"
+                if api_err:
+                    err_msg = f"检查更新失败（API：{api_err[:80]}；网页：{str(web_exc)[:80]}）"
+                return self._set_state(
+                    phase="error",
+                    checked_at=now_str,
+                    error=err_msg,
+                    message=err_msg,
+                )
+
+        cmp = _compare_versions(info["latest_version"], APP_VERSION)
+        if cmp > 0:
+            size_txt = f" · {_format_bytes_mb(info['asset_size'])}" if info["asset_size"] > 0 else ""
+            msg = f"发现新版本 v{info['latest_version']}{size_txt}"
+            if not info["asset_url"]:
+                msg += "（未找到 Windows .exe 资产，请打开发布页下载）"
+            return self._set_state(
+                phase="update_available",
+                checked_at=now_str,
+                error="",
+                message=msg,
+                download_bytes=0,
+                download_total=info["asset_size"],
+                progress_pct=0,
+                **info,
+            )
+
+        return self._set_state(
+            phase="up_to_date",
+            checked_at=now_str,
+            error="",
+            message=f"当前已是最新版本 v{APP_VERSION}（远端最新：{info['latest_tag']}）",
+            download_bytes=0,
+            download_total=0,
+            progress_pct=0,
+            **info,
+        )
+
+    def start_download_and_apply(self) -> dict:
+        with self._lock:
+            st = dict(self._state)
+            if st["phase"] in ("downloading", "applying"):
+                return {"ok": True, "message": "更新正在进行中"}
+            if st["phase"] != "update_available":
+                return {"ok": False, "message": "当前没有可安装的新版本，请先点击「检查更新」"}
+            if not st["asset_url"] or not _is_allowed_update_url(st["asset_url"]):
+                return {"ok": False, "message": "未找到受信任的 Windows 安装包地址，请打开发布页手动下载"}
+            if not getattr(sys, "frozen", False):
+                return {"ok": False, "message": "当前为源码运行模式，无法直接覆盖 exe；请使用 git pull 或打开发布页下载"}
+            self._state["phase"] = "downloading"
+            self._state["error"] = ""
+            self._state["download_bytes"] = 0
+            self._state["download_total"] = int(st["asset_size"] or 0)
+            self._state["progress_pct"] = 0
+            self._state["message"] = f"正在下载 v{st['latest_version']}..."
+
+        threading.Thread(target=self._download_and_apply_worker, args=(st,), daemon=True).start()
+        return {"ok": True}
+
+    def _download_with_retry(self, url: str, dest: Path, expected_size: int) -> tuple[int, str]:
+        last_err = ""
+        for attempt in range(2):
+            try:
+                if dest.exists():
+                    dest.unlink(missing_ok=True)
+                req = urllib.request.Request(url, headers={"User-Agent": self._ua()})
+                sha = hashlib.sha256()
+                received = 0
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    cl = resp.headers.get("Content-Length")
+                    total = expected_size if expected_size > 0 else (int(cl) if cl and cl.isdigit() else 0)
+                    with open(dest, "wb") as f:
+                        while True:
+                            chunk = resp.read(65536)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            sha.update(chunk)
+                            received += len(chunk)
+                            pct = min(99, int(received * 100 / total)) if total > 0 else 0
+                            self._set_state(
+                                download_bytes=received,
+                                download_total=total,
+                                progress_pct=pct,
+                                message=(
+                                    f"正在下载：{_format_bytes_mb(received)} / {_format_bytes_mb(total)} ({pct}%)"
+                                    if total > 0
+                                    else f"正在下载：{_format_bytes_mb(received)}"
+                                ),
+                            )
+                return received, sha.hexdigest().upper()
+            except Exception as exc:
+                last_err = str(exc)
+                if attempt == 0:
+                    self._set_state(message="下载中断，正在重试...")
+                    time.sleep(1.0)
+        raise RuntimeError(last_err or "下载失败")
+
+    def _write_and_launch_updater_ps1(self, tmp_dir: Path, new_exe: Path, target_exe: Path) -> None:
+        ps1_path = tmp_dir / "apply_update.ps1"
+        pid = os.getpid()
+        def _ps_quote(s: str) -> str:
+            return "'" + str(s).replace("'", "''") + "'"
+        ps_script = f"""$ErrorActionPreference = 'Stop'
+$targetPid = {pid}
+$newExe = {_ps_quote(str(new_exe))}
+$targetExe = {_ps_quote(str(target_exe))}
+$tmpDir = {_ps_quote(str(tmp_dir))}
+$bakExe = $targetExe + '.upd_bak'
+$errLog = Join-Path $env:TEMP 'colab_monitor_update_error.log'
+
+# Wait for running Python child process and any bootloader sharing targetExe path
+for ($i = 0; $i -lt 60; $i++) {{
+    $p1 = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
+    $p2 = Get-Process -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -eq $targetExe }}
+    if (-not $p1 -and -not $p2) {{ break }}
+    Start-Sleep -Milliseconds 500
+}}
+
+try {{
+    if (Test-Path -LiteralPath $targetExe) {{
+        Copy-Item -LiteralPath $targetExe -Destination $bakExe -Force -ErrorAction SilentlyContinue
+    }}
+    $copied = $false
+    $lastErr = ''
+    for ($i = 0; $i -lt 20; $i++) {{
+        try {{
+            Copy-Item -LiteralPath $newExe -Destination $targetExe -Force -ErrorAction Stop
+            $copied = $true
+            break
+        }} catch {{
+            $lastErr = $_.Exception.Message
+            Start-Sleep -Milliseconds 500
+        }}
+    }}
+    if (-not $copied) {{
+        throw "Failed to overwrite executable: $lastErr"
+    }}
+    Remove-Item -LiteralPath $bakExe -Force -ErrorAction SilentlyContinue
+    Start-Process -FilePath $targetExe
+}} catch {{
+    $msg = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $($_.Exception.Message)"
+    Set-Content -LiteralPath $errLog -Value $msg -Encoding UTF8 -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $bakExe) {{
+        Copy-Item -LiteralPath $bakExe -Destination $targetExe -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $bakExe -Force -ErrorAction SilentlyContinue
+    }}
+    try {{
+        Add-Type -AssemblyName System.Windows.Forms
+        [System.Windows.Forms.MessageBox]::Show("自动更新失败：$($_.Exception.Message)`n日志：$errLog", "Colab 监控看板更新失败") | Out-Null
+    }} catch {{}}
+}} finally {{
+    Start-Sleep -Milliseconds 800
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}}
+"""
+        ps1_path.write_text(ps_script, encoding="utf-8-sig")
+        flags = CREATE_NO_WINDOW
+        if sys.platform == "win32":
+            flags |= 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        subprocess.Popen(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", str(ps1_path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            creationflags=flags,
+        )
+
+    def _download_and_apply_worker(self, st: dict) -> None:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="colab_monitor_upd_"))
+        new_exe = tmp_dir / "update.exe"
+        target_exe = Path(sys.executable).resolve()
+        try:
+            url = str(st["asset_url"])
+            expected_size = int(st.get("asset_size") or 0)
+            expected_sha = str(st.get("expected_sha256") or "").strip().upper()
+            received, actual_sha = self._download_with_retry(url, new_exe, expected_size)
+
+            if received < 1_000_000:
+                raise RuntimeError(f"下载文件异常偏小（{_format_bytes_mb(received)}），已取消更新")
+            if expected_size > 0 and received != expected_size:
+                raise RuntimeError(f"文件大小不匹配（实际 {received} 字节，预期 {expected_size} 字节）")
+            with open(new_exe, "rb") as f:
+                magic = f.read(2)
+            if magic != b"MZ":
+                raise RuntimeError("下载文件不是有效的 Windows 可执行程序（PE 校验失败）")
+            if expected_sha and actual_sha != expected_sha:
+                raise RuntimeError("SHA256 校验不匹配，已中止更新以防文件损坏")
+
+            self._set_state(
+                phase="applying",
+                progress_pct=100,
+                message="校验通过，正在退出并自动替换重启...",
+            )
+            self._write_and_launch_updater_ps1(tmp_dir, new_exe, target_exe)
+            time.sleep(0.8)
+            win = getattr(self.backend, "window", None)
+            if win is not None:
+                try:
+                    win.destroy()
+                except Exception:
+                    os._exit(0)
+            else:
+                os._exit(0)
+        except Exception as exc:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            self._set_state(
+                phase="error",
+                error=str(exc),
+                message=f"更新失败：{exc}",
+            )
+
+    def open_release_page(self) -> dict:
+        with self._lock:
+            url = str(self._state.get("release_url") or GITHUB_RELEASES_URL)
+        if not url.startswith("https://github.com/"):
+            url = GITHUB_RELEASES_URL
+        try:
+            webbrowser.open(url)
+            return {"ok": True, "url": url}
+        except Exception as exc:
+            return {"ok": False, "message": str(exc)}
+
+
 class MonitorBackend:
     """Thread-safe multi-account collector with progressive updates, alerts & multi-GPU requester."""
 
@@ -3448,6 +3915,7 @@ class MonitorBackend:
             "ledger": self.ledger.payload(self.cfg["accounts"]),
         }
         self.requester = MultiGpuRequester(self)
+        self.updater = AppUpdater(self)
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
         self._refresh_in_flight = False
@@ -4100,6 +4568,7 @@ class MonitorBackend:
         with self.lock:
             snap = json.loads(json.dumps(self.state, ensure_ascii=False))
             snap["server_url"] = self.server_url
+            snap["app_version"] = APP_VERSION
             auto_en = bool(self.cfg.get("auto_stop_idle_enabled", True))
             auto_min = _clamp_idle_minutes(self.cfg.get("auto_stop_idle_minutes", DEFAULT_AUTO_STOP_IDLE_MINUTES))
         snap["requester"] = self.requester.snapshot()
@@ -4407,6 +4876,8 @@ def start_local_server(backend: MonitorBackend) -> tuple[ThreadedHTTPServer, int
                 self.wfile.write(body)
             elif self.path.startswith("/api/state"):
                 self._send_json(backend.get_state())
+            elif self.path.startswith("/api/update/status"):
+                self._send_json(backend.updater.status())
             else:
                 self.send_error(404)
 
@@ -4480,6 +4951,12 @@ def start_local_server(backend: MonitorBackend) -> tuple[ThreadedHTTPServer, int
                 self._send_json(backend.requester.stop_all(silent=False))
             elif self.path == "/api/requester/clear_logs":
                 self._send_json(backend.requester.clear_logs())
+            elif self.path == "/api/update/check":
+                self._send_json(backend.updater.check_for_update())
+            elif self.path == "/api/update/apply":
+                self._send_json(backend.updater.start_download_and_apply())
+            elif self.path == "/api/update/open_page":
+                self._send_json(backend.updater.open_release_page())
             else:
                 self.send_error(404)
 
@@ -4822,6 +5299,20 @@ HTML_UI = r"""<!DOCTYPE html>
   .glass-input.idle-modal-input {
     width: 120px; flex: none; padding: 8px 12px; font-size: 18px;
     text-align: center; font-family: var(--font-mono); font-weight: 800; border-radius: 14px;
+  }
+  .update-notes {
+    font-size: 11.5px; color: var(--text-2); line-height: 1.5;
+    background: rgba(255, 255, 255, 0.72); border: 1px solid var(--divider);
+    border-radius: 10px; padding: 7px 10px; max-height: 110px; overflow-y: auto;
+    white-space: pre-wrap; word-break: break-word; user-select: text;
+  }
+  .update-prog-track {
+    height: 6px; border-radius: 999px; background: rgba(15, 23, 42, 0.08); overflow: hidden;
+  }
+  .update-prog-fill {
+    height: 100%; border-radius: 999px;
+    background: linear-gradient(90deg, var(--ios-blue), var(--ios-indigo));
+    transition: width 0.25s ease;
   }
 
   .row-gpu { display: grid; grid-template-columns: 1.08fr 1fr; gap: 12px; flex-shrink: 0; }
@@ -5737,6 +6228,24 @@ HTML_UI = r"""<!DOCTYPE html>
       </div>
 
       <div class="modal-scroll-body">
+        <div class="alert-panel-box" id="updatePanelBox">
+          <div class="switch-row">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <span class="badge blue" id="updCurVerBadge">当前版本 v5.6</span>
+              <span class="field-hint" id="updStatusText">尚未检查更新</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <button type="button" id="btnCheckUpdate" class="pill-btn xs" onclick="checkForAppUpdate()">🔄 检查更新</button>
+              <button type="button" id="btnApplyUpdate" class="pill-btn primary xs hidden" onclick="promptApplyAppUpdate()">⬇ 立即更新</button>
+              <button type="button" id="btnOpenReleasePage" class="pill-btn xs hidden" onclick="openAppReleasePage()">🌐 发布页</button>
+            </div>
+          </div>
+          <div id="updProgWrap" class="hidden" style="display:flex;flex-direction:column;gap:4px">
+            <div class="update-prog-track"><div id="updProgFill" class="update-prog-fill" style="width:0%"></div></div>
+          </div>
+          <div id="updNotesBox" class="update-notes hidden"></div>
+        </div>
+
         <div class="choice-grid cols-2">
           <div class="form-group">
             <label>Colab CLI 路径 (colab.exe)</label>
@@ -7565,6 +8074,122 @@ function renderAccountsEditor() {
     </div>`).join("");
 }
 
+let updatePollTimer = null;
+
+function stopUpdatePolling() {
+  if (updatePollTimer) {
+    clearInterval(updatePollTimer);
+    updatePollTimer = null;
+  }
+}
+
+function renderUpdatePanel(st) {
+  if (!st) return;
+  const curBadge = document.getElementById("updCurVerBadge");
+  const statusEl = document.getElementById("updStatusText");
+  const btnCheck = document.getElementById("btnCheckUpdate");
+  const btnApply = document.getElementById("btnApplyUpdate");
+  const btnPage = document.getElementById("btnOpenReleasePage");
+  const progWrap = document.getElementById("updProgWrap");
+  const progFill = document.getElementById("updProgFill");
+  const notesBox = document.getElementById("updNotesBox");
+  if (!curBadge || !statusEl || !btnCheck || !btnApply || !btnPage) return;
+
+  curBadge.textContent = `当前版本 v${st.current_version || "--"}`;
+  const phase = st.phase || "idle";
+  statusEl.textContent = st.message || "尚未检查更新";
+  statusEl.style.color = phase === "error"
+    ? "var(--ios-red)"
+    : (phase === "update_available" ? "var(--ios-blue)" : (phase === "up_to_date" ? "var(--ios-green)" : "var(--text-3)"));
+
+  btnCheck.disabled = (phase === "checking" || phase === "downloading" || phase === "applying");
+  btnCheck.textContent = phase === "checking" ? "⏳ 检查中..." : "🔄 检查更新";
+
+  const canApply = (phase === "update_available" && Boolean(st.asset_url) && st.is_frozen !== false);
+  btnApply.classList.toggle("hidden", !canApply);
+  btnApply.disabled = !canApply;
+  btnApply.textContent = st.latest_version ? `⬇ 更新到 v${st.latest_version}` : "⬇ 立即更新";
+
+  const showPage = (phase === "update_available" || phase === "up_to_date" || phase === "error") && Boolean(st.release_url);
+  btnPage.classList.toggle("hidden", !showPage);
+
+  const showProg = (phase === "downloading" || phase === "applying");
+  if (progWrap && progFill) {
+    progWrap.classList.toggle("hidden", !showProg);
+    progFill.style.width = `${Math.max(0, Math.min(100, Number(st.progress_pct || 0)))}%`;
+  }
+
+  if (notesBox) {
+    const showNotes = (phase === "update_available" || phase === "downloading" || phase === "applying") && Boolean(st.release_notes);
+    notesBox.classList.toggle("hidden", !showNotes);
+    if (showNotes) notesBox.textContent = st.release_notes;
+  }
+
+  if (phase === "downloading" || phase === "applying") {
+    if (!updatePollTimer) {
+      updatePollTimer = setInterval(refreshUpdateStatus, 450);
+    }
+  } else {
+    stopUpdatePolling();
+  }
+}
+
+async function refreshUpdateStatus() {
+  try {
+    const res = await fetch("/api/update/status", { cache: "no-store" });
+    if (res.ok) {
+      const st = await res.json();
+      renderUpdatePanel(st);
+      return st;
+    }
+  } catch (_) {}
+  return null;
+}
+
+async function checkForAppUpdate() {
+  renderUpdatePanel({
+    current_version: (latestState && latestState.app_version) || "5.6",
+    phase: "checking",
+    message: "正在连接 GitHub 检查最新版本...",
+  });
+  const res = await apiPost("/api/update/check", {});
+  renderUpdatePanel(res);
+  if (res && res.phase === "update_available") {
+    showToast(`发现新版本 v${res.latest_version}，可点击「立即更新」`);
+  } else if (res && res.phase === "up_to_date") {
+    showToast(`当前已是最新版本 v${res.current_version}`);
+  } else if (res && res.phase === "error") {
+    showToast(res.error || "检查更新失败");
+  }
+}
+
+async function promptApplyAppUpdate() {
+  const st = await refreshUpdateStatus();
+  if (!st || st.phase !== "update_available") {
+    showToast("请先点击「检查更新」");
+    return;
+  }
+  const sizeMb = st.asset_size ? `${(Number(st.asset_size) / (1024 * 1024)).toFixed(1)} MB` : "未知大小";
+  openConfirmModal({
+    title: `确认更新到 v${st.latest_version}？`,
+    text: `即将下载 ${st.asset_name || "新版本安装包"}（${sizeMb}）。\n\n校验通过后看板将自动退出、替换当前 exe 并重新启动。`,
+    confirmText: "开始更新",
+    onConfirm: async () => {
+      const r = await apiPost("/api/update/apply", {});
+      if (r && r.ok) {
+        showToast("正在后台下载更新包...");
+        refreshUpdateStatus();
+      } else {
+        showToast((r && r.message) || "无法启动更新");
+      }
+    },
+  });
+}
+
+async function openAppReleasePage() {
+  await apiPost("/api/update/open_page", {});
+}
+
 function openSettingsModal() {
   if (!latestState || !latestState.settings) return;
   const s = latestState.settings;
@@ -7578,6 +8203,7 @@ function openSettingsModal() {
   syncPresetSegButtons("idleModalPresetSeg", initIdleMin);
   editingAccounts = JSON.parse(JSON.stringify(s.accounts || []));
   renderAccountsEditor();
+  refreshUpdateStatus();
   document.getElementById("settingsModal").classList.add("open");
 }
 
