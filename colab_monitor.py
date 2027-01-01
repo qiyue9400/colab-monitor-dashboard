@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Colab Pro Multi-Account & Multi-GPU Real-Time Dashboard — White Liquid Glass v5.4.
+"""Colab Pro Multi-Account & Multi-GPU Real-Time Dashboard — White Liquid Glass v5.5.
 
 Features:
   - Dynamic 1–5 Colab Pro accounts management (OAuth2 / ADC, add/edit/enable/remove)
@@ -46,7 +46,7 @@ from pathlib import Path
 import webview
 
 APP_TITLE = "Colab Pro 算力监控看板"
-APP_VERSION = "5.4"
+APP_VERSION = "5.5"
 WINDOW_TITLE = f"{APP_TITLE} · {APP_VERSION}"
 MUTEX_NAME = "Local\\ColabProMonitorDashboard_SingleInstance_v2"
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
@@ -2270,6 +2270,21 @@ class IdleAutoStopTracker:
                     count += 1
         return count
 
+    def on_timeout_changed(self, old_minutes: int, new_minutes: int, now: float | None = None) -> None:
+        """Clear stale warning flags when timeout is extended beyond the warn window."""
+        if int(new_minutes) <= int(old_minutes):
+            return
+        cur = time.time() if now is None else float(now)
+        timeout_sec = float(_clamp_idle_minutes(new_minutes) * 60)
+        warn_before = AUTO_STOP_WARN_BEFORE_SEC if new_minutes >= 6 else 0.0
+        with self._lock:
+            for entry in self._entries.values():
+                if entry.get("triggered_stop") or entry.get("stopping"):
+                    continue
+                rem = timeout_sec - (cur - float(entry["last_active_ts"]))
+                if rem > warn_before:
+                    entry["warned"] = False
+
     def needs_bg_probe(
         self, session: SessionInfo, timeout_sec: float, now: float | None = None
     ) -> bool:
@@ -3196,7 +3211,7 @@ class MultiGpuRequester:
         spec = ACCELERATOR_SPECS[gpu_u]
         eff_hm = bool(high_mem) and spec.get("high_mem") != "no"
         disp = _accel_label(gpu_u, eff_hm)
-        interval = max(15, min(3600, int(interval_sec or 120)))
+        interval = max(5, min(3600, int(interval_sec or 120)))
         req_mode = "once" if mode == "once" else "loop"
         use_agg = bool(aggregate)
 
@@ -4140,15 +4155,25 @@ class MonitorBackend:
                 "notify_enabled": self.cfg["notify_enabled"],
             }
 
-    def set_auto_stop_config(self, enabled: bool | None = None, minutes: int | float | None = None) -> dict:
+    def set_auto_stop_config(
+        self,
+        enabled: bool | None = None,
+        minutes: int | float | None = None,
+        reset_timer: bool = False,
+    ) -> dict:
         just_enabled = False
+        prev_mins = DEFAULT_AUTO_STOP_IDLE_MINUTES
+        new_mins = DEFAULT_AUTO_STOP_IDLE_MINUTES
         with self.lock:
             prev_enabled = bool(self.cfg.get("auto_stop_idle_enabled", True))
+            prev_mins = _clamp_idle_minutes(self.cfg.get("auto_stop_idle_minutes", DEFAULT_AUTO_STOP_IDLE_MINUTES))
+            new_mins = prev_mins
             if enabled is not None:
                 self.cfg["auto_stop_idle_enabled"] = bool(enabled)
                 just_enabled = (not prev_enabled) and bool(enabled)
             if minutes is not None:
-                self.cfg["auto_stop_idle_minutes"] = _clamp_idle_minutes(minutes)
+                new_mins = _clamp_idle_minutes(minutes)
+                self.cfg["auto_stop_idle_minutes"] = new_mins
             self.state["settings"] = json.loads(json.dumps(self.cfg, ensure_ascii=False))
             save_settings(self.cfg)
             res = {
@@ -4156,8 +4181,13 @@ class MonitorBackend:
                 "auto_stop_idle_enabled": self.cfg["auto_stop_idle_enabled"],
                 "auto_stop_idle_minutes": self.cfg["auto_stop_idle_minutes"],
             }
-        if just_enabled:
-            self.idle_guard.reset_timer("")
+        reset_count = 0
+        if just_enabled or reset_timer:
+            reset_count = self.idle_guard.reset_timer("")
+        elif new_mins != prev_mins:
+            self.idle_guard.on_timeout_changed(prev_mins, new_mins)
+        if reset_timer:
+            res["reset_count"] = reset_count
         return res
 
     def reset_auto_stop_timer(self, session_key: str = "") -> dict:
@@ -4212,8 +4242,12 @@ class MonitorBackend:
 
     def save_user_settings(self, updated: dict) -> dict:
         just_enabled = False
+        prev_mins = DEFAULT_AUTO_STOP_IDLE_MINUTES
+        new_mins = DEFAULT_AUTO_STOP_IDLE_MINUTES
         with self.lock:
             prev_enabled = bool(self.cfg.get("auto_stop_idle_enabled", True))
+            prev_mins = _clamp_idle_minutes(self.cfg.get("auto_stop_idle_minutes", DEFAULT_AUTO_STOP_IDLE_MINUTES))
+            new_mins = prev_mins
             for k in ("colab_exe", "log_path"):
                 if k in updated and isinstance(updated[k], str) and updated[k].strip():
                     self.cfg[k] = updated[k].strip()
@@ -4222,7 +4256,8 @@ class MonitorBackend:
                 just_enabled = (not prev_enabled) and new_en
                 self.cfg["auto_stop_idle_enabled"] = new_en
             if "auto_stop_idle_minutes" in updated and updated["auto_stop_idle_minutes"] is not None:
-                self.cfg["auto_stop_idle_minutes"] = _clamp_idle_minutes(updated["auto_stop_idle_minutes"])
+                new_mins = _clamp_idle_minutes(updated["auto_stop_idle_minutes"])
+                self.cfg["auto_stop_idle_minutes"] = new_mins
             if isinstance(updated.get("accounts"), list) and len(updated["accounts"]) > 0:
                 norm_accs = _normalize_accounts(updated["accounts"])
                 self.cfg["accounts"] = norm_accs
@@ -4237,6 +4272,8 @@ class MonitorBackend:
             save_settings(self.cfg)
         if just_enabled:
             self.idle_guard.reset_timer("")
+        elif new_mins != prev_mins:
+            self.idle_guard.on_timeout_changed(prev_mins, new_mins)
         self.trigger_refresh()
         return {"ok": True, "settings": self.state["settings"]}
 
@@ -4407,6 +4444,7 @@ def start_local_server(backend: MonitorBackend) -> tuple[ThreadedHTTPServer, int
                     backend.set_auto_stop_config(
                         enabled=data.get("enabled"),
                         minutes=data.get("minutes"),
+                        reset_timer=bool(data.get("reset_timer", False)),
                     )
                 )
             elif self.path == "/api/auto_stop/reset":
@@ -4655,7 +4693,7 @@ HTML_UI = r"""<!DOCTYPE html>
   .accounts-track .acc-card { flex: 1 0 285px; min-width: 280px; }
   .global-summary-wrap { flex: 0 0 328px; display: flex; flex-direction: column; }
   .global-summary-wrap .acc-card { flex: 1; }
-  .acc-card { padding: 14px 16px 13px; display: flex; flex-direction: column; gap: 7px; }
+  .acc-card { padding: 14px 16px 13px; display: flex; flex-direction: column; gap: 7px; min-width: 0; overflow: hidden; }
 
   .gpu-switch-strip {
     display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
@@ -4767,6 +4805,24 @@ HTML_UI = r"""<!DOCTYPE html>
   }
   .glass-select { flex: 1; min-width: 140px; }
   .glass-select:focus, .glass-input:focus { border-color: var(--ios-blue); box-shadow: 0 0 0 3px rgba(0, 122, 255, 0.14); }
+  .segmented.compact .seg-btn { padding: 3px 8px; font-size: 11px; }
+  .idle-inline-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding-top: 6px; border-top: 1px solid var(--divider); min-width: 0;
+  }
+  .idle-inline-controls { display: flex; align-items: center; gap: 5px; flex: none; min-width: 0; }
+  .glass-select.idle-select {
+    flex: none; width: auto; min-width: 84px; max-width: 118px;
+    padding: 3px 8px; font-size: 11px; font-weight: 700; border-radius: 10px;
+  }
+  .glass-input.idle-min-input {
+    width: 72px; flex: none; padding: 4px 8px; font-size: 12px;
+    text-align: center; font-family: var(--font-mono); font-weight: 700;
+  }
+  .glass-input.idle-modal-input {
+    width: 120px; flex: none; padding: 8px 12px; font-size: 18px;
+    text-align: center; font-family: var(--font-mono); font-weight: 800; border-radius: 14px;
+  }
 
   .row-gpu { display: grid; grid-template-columns: 1.08fr 1fr; gap: 12px; flex-shrink: 0; }
   .gpu-card { padding: 15px 18px; display: flex; flex-direction: column; gap: 12px; }
@@ -5384,6 +5440,25 @@ HTML_UI = r"""<!DOCTYPE html>
         <article class="glass req-card">
           <div class="alert-panel-box">
             <div class="switch-row">
+              <label class="toggle-pill"><input id="chkAutoStopIdleHome" type="checkbox" checked /> 闲置自动释放</label>
+              <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+                <div class="segmented compact" id="idleHomePresetSeg">
+                  <button type="button" class="seg-btn" data-min="15">15m</button>
+                  <button type="button" class="seg-btn active" data-min="30">30m</button>
+                  <button type="button" class="seg-btn" data-min="60">60m</button>
+                  <button type="button" class="seg-btn" data-min="120">120m</button>
+                </div>
+                <button type="button" id="btnHomeCustomIdle" class="pill-btn xs" onclick="openIdleCustomModal()">自定义…</button>
+              </div>
+            </div>
+            <div class="switch-row">
+              <span id="idleHomeStatusHint" class="field-hint">默认 30 分钟无操作自动释放（提前 3 分钟提醒）</span>
+              <button type="button" id="btnHomeResetIdle" class="pill-btn xs" onclick="resetIdleTimer('')" title="重置所有在线显卡的闲置计时">↺ 重置计时</button>
+            </div>
+          </div>
+
+          <div class="alert-panel-box">
+            <div class="switch-row">
               <label class="toggle-pill"><input id="chkNotify" type="checkbox" checked /> 桌面通知</label>
               <label class="toggle-pill"><input id="chkVoice" type="checkbox" checked /> 中文语音播报（精简3遍，不读会话名）</label>
             </div>
@@ -5474,13 +5549,16 @@ HTML_UI = r"""<!DOCTYPE html>
             </div>
             <div class="interval-row">
               <div class="segmented" id="reqIntervalSeg">
-                <button type="button" class="seg-btn" data-sec="30">30秒</button>
-                <button type="button" class="seg-btn" data-sec="60">1分钟</button>
-                <button type="button" class="seg-btn active" data-sec="120">2分钟</button>
-                <button type="button" class="seg-btn" data-sec="180">3分钟</button>
-                <button type="button" class="seg-btn" data-sec="300">5分钟</button>
+                <button type="button" class="seg-btn" data-sec="5">5s</button>
+                <button type="button" class="seg-btn" data-sec="10">10s</button>
+                <button type="button" class="seg-btn" data-sec="15">15s</button>
+                <button type="button" class="seg-btn" data-sec="30">30s</button>
+                <button type="button" class="seg-btn" data-sec="60">1m</button>
+                <button type="button" class="seg-btn active" data-sec="120">2m</button>
+                <button type="button" class="seg-btn" data-sec="180">3m</button>
+                <button type="button" class="seg-btn" data-sec="300">5m</button>
               </div>
-              <input id="inReqInterval" class="glass-input interval-custom" type="number" min="15" max="3600" value="120" />
+              <input id="inReqInterval" class="glass-input interval-custom" type="number" min="5" max="3600" value="120" />
               <span class="field-hint">秒</span>
             </div>
           </div>
@@ -5676,16 +5754,47 @@ HTML_UI = r"""<!DOCTYPE html>
         <div class="alert-panel-box">
           <div class="switch-row">
             <label class="toggle-pill"><input id="chkAutoStopIdle" type="checkbox" checked /> 申请到卡后无操作自动释放（闲置保护）</label>
-            <div style="display:flex;align-items:center;gap:6px">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <div class="segmented compact" id="idleModalPresetSeg">
+                <button type="button" class="seg-btn" data-min="15">15m</button>
+                <button type="button" class="seg-btn active" data-min="30">30m</button>
+                <button type="button" class="seg-btn" data-min="45">45m</button>
+                <button type="button" class="seg-btn" data-min="60">60m</button>
+                <button type="button" class="seg-btn" data-min="120">120m</button>
+              </div>
               <span class="field-hint">无操作时长</span>
-              <input id="inAutoStopMinutes" class="glass-input" type="number" min="5" max="720" value="30" style="width:76px;padding:4px 8px" />
+              <input id="inAutoStopMinutes" class="glass-input idle-min-input" type="number" min="5" max="720" value="30" />
               <span class="field-hint">分钟</span>
             </div>
           </div>
-          <div class="field-hint">仅在 GPU 低负载 (&lt;5%)、CPU 低负载 (&lt;25%)、无活跃内核且无新日志/CLI 操作达到设定时长后自动停止释放；断网或复核失败时暂缓释放，避免误杀训练。提前 3 分钟弹窗与语音提醒。</div>
+          <div class="field-hint">默认 30 分钟，可自行调整（5–720 分钟）。仅在 GPU 低负载 (&lt;5%)、CPU 低负载 (&lt;25%)、无活跃内核且无新日志/CLI 操作达到设定时长后自动停止释放；断网或复核失败时暂缓释放，避免误杀训练。提前 3 分钟弹窗与语音提醒。</div>
         </div>
 
         <div id="accountsEditorList" style="display:flex;flex-direction:column;gap:9px"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- CUSTOM IDLE AUTO-STOP MODAL -->
+  <div id="idleCustomModal" class="modal-backdrop" style="z-index:65">
+    <div class="glass modal-card" style="width:400px">
+      <div class="modal-title">自定义闲置自动释放时长</div>
+      <div class="confirm-text" style="font-size:12px;color:var(--text-2)">连续无操作达到设定分钟数后自动停止并释放显卡（默认 30 分钟，可填 5–720 分钟）。确认后会保存设置并立即重置闲置计时。</div>
+      <div class="segmented compact" id="idleCustomPresetSeg" style="justify-content:center">
+        <button type="button" class="seg-btn" data-min="15">15m</button>
+        <button type="button" class="seg-btn" data-min="20">20m</button>
+        <button type="button" class="seg-btn" data-min="30">30m</button>
+        <button type="button" class="seg-btn" data-min="45">45m</button>
+        <button type="button" class="seg-btn" data-min="60">60m</button>
+        <button type="button" class="seg-btn" data-min="120">120m</button>
+      </div>
+      <div style="display:flex;align-items:center;justify-content:center;gap:8px;padding:4px 0">
+        <input id="inIdleCustomMinutes" class="glass-input idle-modal-input" type="number" min="5" max="720" value="30" />
+        <span style="font-size:13px;font-weight:700;color:var(--text-2)">分钟</span>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="pill-btn" onclick="closeIdleCustomModal()">取消</button>
+        <button type="button" id="btnIdleCustomConfirm" class="pill-btn primary">✓ 确认并重置计时</button>
       </div>
     </div>
   </div>
@@ -6083,6 +6192,212 @@ function formatAutoStopBadge(info, autoCfg) {
   return { cls: "badge blue", text: `闲置余 ${fmtMMSS(rem)}`, title: `无操作 ${mins} 分钟自动释放 · 最近活动：${reason}` };
 }
 
+const AUTO_STOP_PRESETS = [15, 20, 30, 45, 60, 120];
+let liveIdlePendingCustom = false;
+
+function clampIdleMinutes(val, fallback = 30) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(5, Math.min(720, Math.round(n)));
+}
+
+function syncPresetSegButtons(segId, mins) {
+  document.querySelectorAll(`#${segId} .seg-btn`).forEach((b) => {
+    b.classList.toggle("active", Number(b.dataset.min) === Number(mins));
+  });
+}
+
+function populateLiveIdleSelectOptions(sel, mins) {
+  const curCustomOpt = sel.querySelector('option[data-custom-val="1"]');
+  const isPreset = AUTO_STOP_PRESETS.includes(mins);
+  if (isPreset) {
+    if (curCustomOpt) curCustomOpt.remove();
+  } else {
+    const label = `${mins} 分钟（自定义）`;
+    if (curCustomOpt) {
+      curCustomOpt.value = String(mins);
+      curCustomOpt.textContent = label;
+    } else {
+      const customTrigger = sel.querySelector('option[value="custom"]');
+      const opt = document.createElement("option");
+      opt.value = String(mins);
+      opt.textContent = label;
+      opt.setAttribute("data-custom-val", "1");
+      sel.insertBefore(opt, customTrigger);
+    }
+  }
+}
+
+function syncAutoStopUI(autoStop, activeCount = 0) {
+  const enabled = !(autoStop && autoStop.enabled === false);
+  const mins = clampIdleMinutes(autoStop ? autoStop.timeout_minutes : 30);
+  const activeEl = document.activeElement;
+
+  const chkLive = document.getElementById("chkLiveIdleEnabled");
+  if (chkLive) chkLive.checked = enabled;
+  const selLive = document.getElementById("selLiveIdlePreset");
+  if (selLive && activeEl !== selLive) {
+    populateLiveIdleSelectOptions(selLive, mins);
+    selLive.value = String(mins);
+    selLive.disabled = !enabled;
+  }
+  const btnLiveConfirm = document.getElementById("btnLiveIdleConfirm");
+  if (btnLiveConfirm) {
+    btnLiveConfirm.disabled = !enabled;
+  }
+
+  const chkHome = document.getElementById("chkAutoStopIdleHome");
+  if (chkHome) chkHome.checked = enabled;
+  syncPresetSegButtons("idleHomePresetSeg", enabled ? mins : -1);
+  const btnHomeCustom = document.getElementById("btnHomeCustomIdle");
+  if (btnHomeCustom) {
+    const isHomePreset = [15, 30, 60, 120].includes(mins);
+    btnHomeCustom.textContent = isHomePreset ? "自定义…" : `自定义(${mins}m)`;
+    btnHomeCustom.disabled = !enabled;
+  }
+  const homeHint = document.getElementById("idleHomeStatusHint");
+  if (homeHint) {
+    const warnTxt = mins >= 6 ? "（提前 3 分钟提醒）" : "（到期复核后直接释放）";
+    homeHint.textContent = enabled
+      ? `连续 ${mins} 分钟无操作自动释放${warnTxt}`
+      : "闲置自动释放已关闭，请留意及时手动释放算力";
+  }
+  const btnHomeReset = document.getElementById("btnHomeResetIdle");
+  if (btnHomeReset) {
+    btnHomeReset.disabled = !(enabled && activeCount > 0);
+  }
+}
+
+async function saveAutoStopConfig(patch, toastMsg) {
+  const body = {};
+  if (typeof patch.enabled === "boolean") body.enabled = patch.enabled;
+  if (patch.minutes !== undefined) body.minutes = clampIdleMinutes(patch.minutes);
+  if (patch.reset_timer) body.reset_timer = true;
+  const res = await apiPost("/api/auto_stop/config", body);
+  if (res && res.ok) {
+    if (latestState) {
+      latestState.settings = latestState.settings || {};
+      latestState.settings.auto_stop_idle_enabled = res.auto_stop_idle_enabled;
+      latestState.settings.auto_stop_idle_minutes = res.auto_stop_idle_minutes;
+      latestState.auto_stop = latestState.auto_stop || {};
+      latestState.auto_stop.enabled = res.auto_stop_idle_enabled;
+      latestState.auto_stop.timeout_minutes = res.auto_stop_idle_minutes;
+      const allSess = latestState.all_sessions || [];
+      syncAutoStopUI(latestState.auto_stop, allSess.length);
+    }
+    if (toastMsg) showToast(toastMsg(res));
+    pollNow();
+  }
+  return res;
+}
+
+function openIdleCustomModal() {
+  const curMins = clampIdleMinutes(latestState && latestState.auto_stop ? latestState.auto_stop.timeout_minutes : 30);
+  const inEl = document.getElementById("inIdleCustomMinutes");
+  if (inEl) inEl.value = String(curMins);
+  syncPresetSegButtons("idleCustomPresetSeg", curMins);
+  document.getElementById("idleCustomModal").classList.add("open");
+  if (inEl) {
+    setTimeout(() => { inEl.focus(); inEl.select(); }, 40);
+  }
+}
+
+function closeIdleCustomModal() {
+  document.getElementById("idleCustomModal").classList.remove("open");
+  if (liveIdlePendingCustom) {
+    liveIdlePendingCustom = false;
+    const sel = document.getElementById("selLiveIdlePreset");
+    const mins = clampIdleMinutes(latestState && latestState.auto_stop ? latestState.auto_stop.timeout_minutes : 30);
+    if (sel) {
+      populateLiveIdleSelectOptions(sel, mins);
+      sel.value = String(mins);
+    }
+  }
+}
+
+function ensureGlobalSummaryCard() {
+  const wrap = document.getElementById("globalSummaryWrap");
+  if (!wrap) return null;
+  let card = document.getElementById("globalSummaryCard");
+  if (card) return card;
+  wrap.innerHTML = `
+    <article class="glass acc-card" id="globalSummaryCard">
+      <div class="card-head">
+        <span class="card-title">全局汇总与手动释放</span>
+        <span class="badge ok" id="gsRateBadge">总计费 0.00/hr</span>
+      </div>
+      <div class="balance-row">
+        <div><span class="balance-num" id="gsTotalBal">--</span><span class="balance-unit">总积分 CU</span></div>
+        <span class="rate-val" id="gsActiveCount" style="color:var(--ios-blue)">0 活跃</span>
+      </div>
+      <div class="ctrl-row">
+        <select class="glass-select" id="gsSessionSelect" onchange="jumpToGpuMonitor(this.value)"></select>
+        <button type="button" class="pill-btn danger xs" id="gsBtnReleaseCur">释放当前</button>
+        <button type="button" class="pill-btn danger xs" id="gsBtnReleaseAll" onclick="promptReleaseAllSessions()">释放全部</button>
+      </div>
+      <div class="idle-inline-row" id="gsIdleControlRow">
+        <label class="toggle-pill" style="font-size:11.5px;gap:5px;white-space:nowrap;flex:none" title="开启后连续无操作达到设定分钟数自动释放显卡">
+          <input id="chkLiveIdleEnabled" type="checkbox" checked style="width:14px;height:14px" /> 闲置释放
+        </label>
+        <div class="idle-inline-controls">
+          <select id="selLiveIdlePreset" class="glass-select idle-select" title="选择无操作自动释放时长">
+            <option value="15">15 分钟</option>
+            <option value="20">20 分钟</option>
+            <option value="30" selected>30 分钟</option>
+            <option value="45">45 分钟</option>
+            <option value="60">60 分钟</option>
+            <option value="120">120 分钟</option>
+            <option value="custom">自定义…</option>
+          </select>
+          <button type="button" id="btnLiveIdleConfirm" class="pill-btn primary xs" title="确认所选时长并重置闲置计时">确认</button>
+        </div>
+      </div>
+      <div id="gsAutoStatusRow" class="hidden" style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">
+        <div style="display:flex;align-items:center;gap:6px;min-width:0">
+          <span id="gsAutoBadge" class="badge"></span>
+          <span id="gsAutoSummary" class="empty-hint"></span>
+        </div>
+        <button type="button" id="gsBtnResetIdle" class="pill-btn xs" onclick="resetIdleTimer('')" title="重置所有在线显卡的闲置计时">↺ 重置计时</button>
+      </div>
+      <div class="empty-hint" id="gsMetaTxt"></div>
+    </article>`;
+
+  document.getElementById("gsBtnReleaseCur").onclick = () => {
+    const k = (latestState && latestState.selected_session_key) || "";
+    if (k) promptReleaseSession(k);
+  };
+  document.getElementById("chkLiveIdleEnabled").onchange = (e) => {
+    saveAutoStopConfig(
+      { enabled: Boolean(e.target.checked) },
+      (r) => r.auto_stop_idle_enabled
+        ? `已开启闲置自动释放（${r.auto_stop_idle_minutes} 分钟无操作）`
+        : "已关闭闲置自动释放"
+    );
+  };
+  document.getElementById("selLiveIdlePreset").onchange = (e) => {
+    const val = e.target.value;
+    if (val === "custom") {
+      liveIdlePendingCustom = true;
+      openIdleCustomModal();
+    }
+  };
+  document.getElementById("btnLiveIdleConfirm").onclick = () => {
+    const sel = document.getElementById("selLiveIdlePreset");
+    if (!sel) return;
+    if (sel.value === "custom") {
+      liveIdlePendingCustom = true;
+      openIdleCustomModal();
+      return;
+    }
+    const mins = clampIdleMinutes(sel.value);
+    saveAutoStopConfig(
+      { enabled: true, minutes: mins, reset_timer: true },
+      (r) => `已设为 ${r.auto_stop_idle_minutes} 分钟无操作释放，并已重置计时`
+    );
+  };
+  return document.getElementById("globalSummaryCard");
+}
+
 async function resetIdleTimer(key) {
   const res = await apiPost("/api/auto_stop/reset", { key: key || "" });
   if (res && res.ok) {
@@ -6199,7 +6514,8 @@ function renderAccountsGrid(st) {
     hintEl.textContent = `已配置 ${order.length}/${MAX_ACCOUNTS} 个账号 · 可用下方拖动条或滚轮左右滑动查看全部额度（点击会话跳转对应显卡监控）`;
   }
 
-  // Pinned Global Summary & Quick Release card
+  // Pinned Global Summary & Quick Release card (stable DOM to preserve select/focus state)
+  ensureGlobalSummaryCard();
   const activeSess = allSess.find((s) => s.key === selectedKey);
   const autoStop = st.auto_stop || { enabled: true, timeout_minutes: 30, sessions: {} };
   const autoMins = autoStop.timeout_minutes || 30;
@@ -6210,42 +6526,58 @@ function renderAccountsGrid(st) {
     ? `当前监控: ${activeSess.label} (${activeSess.endpoint})`
     : (totRate > 0.01 ? "检测到计费进行中，正在重新同步在线会话..." : `所有账号当前均无运行中的 GPU 会话 · 闲置保护：${autoStop.enabled ? autoMins + "m 无操作自动释放" : "已关闭"}`);
 
-  let autoRowHtml = "";
-  if (allSess.length) {
-    const curAutoInfo = activeSess && autoStop.sessions ? autoStop.sessions[activeSess.key] : null;
-    const ab = formatAutoStopBadge(curAutoInfo, autoStop);
-    const minRem = autoStop.min_remaining_sec;
-    const summaryText = !autoStop.enabled
-      ? "自动释放已关闭"
-      : (minRem != null ? `最短剩余 ${fmtMMSS(minRem)}` : `${autoMins}m 自动释放`);
-    autoRowHtml = `
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">
-        <div style="display:flex;align-items:center;gap:6px;min-width:0">
-          <span class="${ab.cls}" title="${escapeHtml(ab.title)}">${escapeHtml(ab.text)}</span>
-          <span class="empty-hint" title="${escapeHtml(ab.title)}">${escapeHtml(summaryText)}</span>
-        </div>
-        ${autoStop.enabled ? `<button type="button" class="pill-btn xs" onclick="resetIdleTimer('')" title="重置所有在线显卡的闲置计时">↺ 重置计时</button>` : ""}
-      </div>`;
+  const rateBadge = document.getElementById("gsRateBadge");
+  if (rateBadge) {
+    rateBadge.className = `badge ${totRate > 0 ? "burn" : "ok"}`;
+    rateBadge.textContent = `总计费 ${totRate.toFixed(2)}/hr`;
   }
+  const totBalEl = document.getElementById("gsTotalBal");
+  if (totBalEl) totBalEl.textContent = anyOk ? totBal.toFixed(2) : "--";
+  const actCntEl = document.getElementById("gsActiveCount");
+  if (actCntEl) actCntEl.textContent = `${allSess.length} 活跃`;
+  const gsSel = document.getElementById("gsSessionSelect");
+  if (gsSel && document.activeElement !== gsSel) {
+    const sig = `${selectedKey}|${allSess.map((s) => `${s.key}:${s.label}`).join(",")}`;
+    if (gsSel.dataset.sig !== sig) {
+      gsSel.dataset.sig = sig;
+      gsSel.innerHTML = selOpts;
+    }
+  }
+  const btnCur = document.getElementById("gsBtnReleaseCur");
+  if (btnCur) btnCur.disabled = allSess.length === 0;
+  const btnAll = document.getElementById("gsBtnReleaseAll");
+  if (btnAll) btnAll.disabled = allSess.length <= 1;
 
-  document.getElementById("globalSummaryWrap").innerHTML = `
-    <article class="glass acc-card">
-      <div class="card-head">
-        <span class="card-title">全局汇总与手动释放</span>
-        <span class="badge ${totRate > 0 ? "burn" : "ok"}">总计费 ${totRate.toFixed(2)}/hr</span>
-      </div>
-      <div class="balance-row">
-        <div><span class="balance-num">${anyOk ? totBal.toFixed(2) : "--"}</span><span class="balance-unit">总积分 CU</span></div>
-        <span class="rate-val" style="color:var(--ios-blue)">${allSess.length} 活跃</span>
-      </div>
-      <div class="ctrl-row">
-        <select class="glass-select" onchange="jumpToGpuMonitor(this.value)">${selOpts}</select>
-        <button type="button" class="pill-btn danger xs" ${allSess.length ? "" : "disabled"} onclick="promptReleaseSession('${escapeHtml(selectedKey)}')">释放当前</button>
-        <button type="button" class="pill-btn danger xs" ${allSess.length > 1 ? "" : "disabled"} onclick="promptReleaseAllSessions()">释放全部</button>
-      </div>
-      ${autoRowHtml}
-      <div class="empty-hint">${escapeHtml(metaTxt)}</div>
-    </article>`;
+  const autoStatusRow = document.getElementById("gsAutoStatusRow");
+  if (autoStatusRow) {
+    if (allSess.length) {
+      autoStatusRow.classList.remove("hidden");
+      const curAutoInfo = activeSess && autoStop.sessions ? autoStop.sessions[activeSess.key] : null;
+      const ab = formatAutoStopBadge(curAutoInfo, autoStop);
+      const minRem = autoStop.min_remaining_sec;
+      const summaryText = !autoStop.enabled
+        ? "自动释放已关闭"
+        : (minRem != null ? `最短剩余 ${fmtMMSS(minRem)}` : `${autoMins}m 自动释放`);
+      const abEl = document.getElementById("gsAutoBadge");
+      if (abEl) {
+        abEl.className = ab.cls;
+        abEl.title = ab.title;
+        abEl.textContent = ab.text;
+      }
+      const asEl = document.getElementById("gsAutoSummary");
+      if (asEl) {
+        asEl.title = ab.title;
+        asEl.textContent = summaryText;
+      }
+      const rBtn = document.getElementById("gsBtnResetIdle");
+      if (rBtn) rBtn.classList.toggle("hidden", !autoStop.enabled);
+    } else {
+      autoStatusRow.classList.add("hidden");
+    }
+  }
+  const metaEl = document.getElementById("gsMetaTxt");
+  if (metaEl) metaEl.textContent = metaTxt;
+  syncAutoStopUI(autoStop, allSess.length);
 
   // GPU Telemetry dropdown selector (no release button here, clean switching)
   const gpuSel = document.getElementById("gpuTelemetrySelect");
@@ -7241,7 +7573,9 @@ function openSettingsModal() {
   const autoChk = document.getElementById("chkAutoStopIdle");
   if (autoChk) autoChk.checked = s.auto_stop_idle_enabled !== false;
   const autoMin = document.getElementById("inAutoStopMinutes");
-  if (autoMin) autoMin.value = s.auto_stop_idle_minutes || 30;
+  const initIdleMin = clampIdleMinutes(s.auto_stop_idle_minutes || 30);
+  if (autoMin) autoMin.value = initIdleMin;
+  syncPresetSegButtons("idleModalPresetSeg", initIdleMin);
   editingAccounts = JSON.parse(JSON.stringify(s.accounts || []));
   renderAccountsEditor();
   document.getElementById("settingsModal").classList.add("open");
@@ -7390,6 +7724,65 @@ document.querySelectorAll("#reqIntervalSeg .seg-btn").forEach((btn) => {
   btn.onclick = () => { document.getElementById("inReqInterval").value = btn.dataset.sec; syncReqChoiceUI(); };
 });
 document.getElementById("inReqInterval").oninput = syncReqChoiceUI;
+document.getElementById("chkAutoStopIdleHome").onchange = (e) => {
+  saveAutoStopConfig(
+    { enabled: Boolean(e.target.checked) },
+    (r) => r.auto_stop_idle_enabled
+      ? `已开启闲置自动释放（${r.auto_stop_idle_minutes} 分钟无操作）`
+      : "已关闭闲置自动释放"
+  );
+};
+document.querySelectorAll("#idleHomePresetSeg .seg-btn").forEach((btn) => {
+  btn.onclick = () => {
+    const mins = clampIdleMinutes(btn.dataset.min);
+    saveAutoStopConfig(
+      { enabled: true, minutes: mins, reset_timer: true },
+      (r) => `闲置自动释放已设为 ${r.auto_stop_idle_minutes} 分钟，并已重置计时`
+    );
+  };
+});
+document.querySelectorAll("#idleCustomPresetSeg .seg-btn").forEach((btn) => {
+  btn.onclick = () => {
+    const mins = clampIdleMinutes(btn.dataset.min);
+    const inEl = document.getElementById("inIdleCustomMinutes");
+    if (inEl) inEl.value = String(mins);
+    syncPresetSegButtons("idleCustomPresetSeg", mins);
+  };
+});
+document.getElementById("inIdleCustomMinutes").addEventListener("input", (e) => {
+  syncPresetSegButtons("idleCustomPresetSeg", Number(e.target.value));
+});
+const submitIdleCustomModal = async () => {
+  const inEl = document.getElementById("inIdleCustomMinutes");
+  const curMins = clampIdleMinutes(latestState && latestState.auto_stop ? latestState.auto_stop.timeout_minutes : 30);
+  const mins = clampIdleMinutes(inEl ? inEl.value : curMins, curMins);
+  if (inEl) inEl.value = String(mins);
+  liveIdlePendingCustom = false;
+  document.getElementById("idleCustomModal").classList.remove("open");
+  await saveAutoStopConfig(
+    { enabled: true, minutes: mins, reset_timer: true },
+    (r) => `闲置自动释放已设为 ${r.auto_stop_idle_minutes} 分钟，并已重置计时`
+  );
+};
+document.getElementById("btnIdleCustomConfirm").onclick = submitIdleCustomModal;
+document.getElementById("inIdleCustomMinutes").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); submitIdleCustomModal(); }
+  if (e.key === "Escape") { e.preventDefault(); closeIdleCustomModal(); }
+});
+document.getElementById("idleCustomModal").addEventListener("click", (e) => {
+  if (e.target.id === "idleCustomModal") closeIdleCustomModal();
+});
+document.querySelectorAll("#idleModalPresetSeg .seg-btn").forEach((btn) => {
+  btn.onclick = () => {
+    const mins = clampIdleMinutes(btn.dataset.min);
+    const inEl = document.getElementById("inAutoStopMinutes");
+    if (inEl) inEl.value = String(mins);
+    syncPresetSegButtons("idleModalPresetSeg", mins);
+  };
+});
+document.getElementById("inAutoStopMinutes").addEventListener("input", (e) => {
+  syncPresetSegButtons("idleModalPresetSeg", Number(e.target.value));
+});
 document.getElementById("chkVoice").onchange = (e) => apiPost("/api/alerts/config", { voice_enabled: e.target.checked }).then(pollNow);
 document.getElementById("chkNotify").onchange = (e) => apiPost("/api/alerts/config", { notify_enabled: e.target.checked }).then(pollNow);
 document.getElementById("btnTestAcq").onclick = () => apiPost("/api/alerts/test", { kind: "acquired", account_id: formReqAcc, gpu: formReqGpu }).then(pollNow);
@@ -7411,7 +7804,7 @@ document.getElementById("chkReqAgg").onchange = (e) => {
 };
 
 document.getElementById("btnReqAdd").onclick = async () => {
-  const intervalSec = Math.max(15, Math.min(3600, Number(document.getElementById("inReqInterval").value) || 120));
+  const intervalSec = Math.max(5, Math.min(3600, Number(document.getElementById("inReqInterval").value) || 120));
   document.getElementById("inReqInterval").value = intervalSec;
   const hmChk = document.getElementById("chkReqHighMem");
   const accSnaps = (latestState && latestState.accounts) || {};
